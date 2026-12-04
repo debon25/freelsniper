@@ -10,10 +10,12 @@ import httpx
 
 from .config import OrderItem, load_config, load_env
 from .filters import check_level1, check_level2_gemini, compute_text_hash, extract_budget
+from .freelance_ru_source import fetch_freelance_ru_items
 from .notifier import TelegramNotifier
 from .rss_source import fetch_rss_items
 from .state import GitHubStateSync, StateError, StateStore
 from .telegram_source import CriticalTelegramError, fetch_telegram_items
+from .telegram_web_source import fetch_telegram_web_items
 
 log = logging.getLogger("freelance_monitor")
 
@@ -77,17 +79,24 @@ async def run_monitor(args: argparse.Namespace) -> int:
         # 2. Collect orders from Telegram and RSS
         collected: list[OrderItem] = []
 
-        try:
-            tg_items = await fetch_telegram_items(cfg.telegram, env, state)
-            collected.extend(tg_items)
-            if env.has_telegram_credentials:
+        if env.has_telegram_credentials:
+            try:
+                tg_items = await fetch_telegram_items(cfg.telegram, env, state)
+                collected.extend(tg_items)
                 state.clear_critical_alert("telegram_auth")
-        except CriticalTelegramError as exc:
-            log.error("Critical Telegram error: %s", exc)
-            await notifier.send_critical_alert("telegram_auth", str(exc), state)
+            except CriticalTelegramError as exc:
+                log.error("Critical Telegram error: %s", exc)
+                await notifier.send_critical_alert("telegram_auth", str(exc), state)
+        else:
+            log.info("TG_STRING_SESSION not set; using public t.me/s/ web preview for open channels.")
+            tg_web_items = await fetch_telegram_web_items(cfg.telegram, state, client=http_client)
+            collected.extend(tg_web_items)
 
         rss_items = await fetch_rss_items(cfg.rss_feeds, state, client=http_client)
         collected.extend(rss_items)
+
+        freelance_ru_items = await fetch_freelance_ru_items(state, client=http_client)
+        collected.extend(freelance_ru_items)
 
         log.info("Total collected candidates: %d", len(collected))
 

@@ -94,6 +94,11 @@
       "enabled": true
     },
     {
+      "name": "FL.ru — Все проекты",
+      "url": "https://www.fl.ru/rss/all.xml",
+      "enabled": true
+    },
+    {
       "name": "Freelancehunt — Открытые проекты",
       "url": "https://freelancehunt.com/projects.rss",
       "enabled": false
