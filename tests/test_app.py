@@ -858,3 +858,38 @@ def test_english_order_badge_in_card() -> None:
     assert is_english_order(ru_item.text) is False
     html_ru = format_order_html(ru_item, fit_level="green", fit_reason="2/10 — простой бот")
     assert "🇬🇧 EN" not in html_ru
+
+
+def test_reddit_source_keeps_only_hiring_and_task(tmp_path: Path) -> None:
+    from src.reddit_source import parse_reddit_posts
+
+    state = StateStore(tmp_path / "reddit_state.json")
+    posts = [
+        {
+            "id": "abc1",
+            "title": "[Hiring] Need Python Telegram bot with SQLite ($150)",
+            "selftext": "Looking for a dev to build a bot.",
+            "permalink": "/r/forhire/comments/abc1/need_python_bot/",
+            "created_utc": 1796420000,
+        },
+        {
+            "id": "abc2",
+            "title": "[For Hire] Python developer available",
+            "selftext": "I can build bots.",
+            "permalink": "/r/forhire/comments/abc2/for_hire/",
+            "created_utc": 1796420000,
+        },
+        {
+            "id": "abc3",
+            "title": "[TASK] Scrape 1000 product prices to Google Sheets ($50)",
+            "selftext": "Need a quick script.",
+            "permalink": "/r/slavelabour/comments/abc3/scrape/",
+            "created_utc": 1796420100,
+        },
+    ]
+    items = parse_reddit_posts(posts, "forhire", state=state)
+    assert len(items) == 2
+    assert items[0].source_title == "Reddit r/forhire"
+    assert items[0].url == "https://www.reddit.com/r/forhire/comments/abc1/need_python_bot/"
+    assert items[1].item_id == "reddit:r/forhire|abc3"
+    assert state.is_rss_seen("reddit:r/forhire", "abc2") is True

@@ -21,6 +21,7 @@ from .filters import (
 )
 from .freelance_ru_source import fetch_freelance_ru_items
 from .notifier import TelegramNotifier
+from .reddit_source import fetch_reddit_items
 from .rss_source import fetch_rss_items
 from .state import GitHubStateSync, StateError, StateStore
 from .telegram_source import CriticalTelegramError, TelegramCollector
@@ -106,6 +107,9 @@ async def _run_one_cycle(
 
     web_board_items = await fetch_web_boards_items(state, client=http_client)
     collected.extend(web_board_items)
+
+    reddit_items = await fetch_reddit_items(state, client=http_client)
+    collected.extend(reddit_items)
 
     log.info("Total collected candidates: %d", len(collected))
 
