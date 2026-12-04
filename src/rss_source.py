@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from calendar import timegm
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from html import unescape
 from html.parser import HTMLParser
 import logging
@@ -67,12 +67,18 @@ def parse_rss_bytes(
     xml_bytes: bytes,
     feed: RssFeedConfig,
     state: StateStore | None = None,
+    max_age_hours: int | None = None,
 ) -> list[OrderItem]:
     """Parse RSS/Atom XML bytes into unseen OrderItem objects."""
     parsed = feedparser.parse(xml_bytes)
     if parsed.bozo and not parsed.entries:
         raise ValueError(f"Malformed RSS feed '{feed.name}': {parsed.bozo_exception}")
 
+    cutoff = (
+        datetime.now(timezone.utc) - timedelta(hours=max_age_hours)
+        if max_age_hours is not None
+        else None
+    )
     items: list[OrderItem] = []
     for entry in parsed.entries:
         entry_id = str(entry.get("id") or entry.get("guid") or entry.get("link") or "").strip()
@@ -107,6 +113,11 @@ def parse_rss_bytes(
                 published_at = datetime.fromtimestamp(timegm(parsed_time), tz=timezone.utc)
             except (TypeError, ValueError, OverflowError):
                 published_at = None
+
+        if cutoff is not None and published_at is not None and published_at < cutoff:
+            if state is not None:
+                state.mark_rss_seen(feed.url, entry_id)
+            continue
 
         link = str(entry.get("link") or "").strip() or None
         author_username = extract_contact_username(full_text)
@@ -152,7 +163,13 @@ async def fetch_rss_items(
                 if resp.status_code != 200:
                     log.warning("RSS feed '%s' returned HTTP %d; skipping.", feed.name, resp.status_code)
                     continue
-                feed_items = parse_rss_bytes(resp.content, feed, state=state)
+                is_cold_start = feed.url not in state.rss_seen
+                feed_items = parse_rss_bytes(
+                    resp.content,
+                    feed,
+                    state=state,
+                    max_age_hours=24 if is_cold_start else None,
+                )
                 log.info("RSS feed '%s': %d new item(s).", feed.name, len(feed_items))
                 all_items.extend(feed_items)
             except Exception as exc:

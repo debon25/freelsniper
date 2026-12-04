@@ -1,6 +1,7 @@
 """Two-level filtering (keywords/regex + optional Gemini LLM) and text utilities."""
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 import hashlib
 import json
@@ -192,15 +193,22 @@ async def check_level2_gemini(
     owns_client = client is None
     http = client or httpx.AsyncClient(timeout=httpx.Timeout(llm_cfg.timeout_sec))
     try:
-        resp = await http.post(
-            url,
-            headers={
-                "Content-Type": "application/json",
-                "x-goog-api-key": api_key,
-            },
-            json=payload,
-            timeout=llm_cfg.timeout_sec,
-        )
+        resp: httpx.Response | None = None
+        for attempt in range(3):
+            resp = await http.post(
+                url,
+                headers={
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": api_key,
+                },
+                json=payload,
+                timeout=llm_cfg.timeout_sec,
+            )
+            if resp.status_code not in (429, 503) or attempt == 2:
+                break
+            await asyncio.sleep(4.0 * (attempt + 1))
+
+        assert resp is not None
         if resp.status_code != 200:
             log.warning("Gemini API HTTP %d; falling back to Level 1.", resp.status_code)
             return Level2Result(
