@@ -352,12 +352,11 @@ def test_notifier_formatting_escaping_and_buttons() -> None:
     )
     assert rendered.startswith("🟢 Понятный бот &lt;с нуля&gt; &amp; БД\n")
     assert "<b>📌 Чат &lt;Python &amp; Bots&gt;</b>" in rendered
-    assert "<b>Суть:</b> Бот &lt;aiogram&gt; &amp; БД" in rendered
     assert "<b>Бюджет:</b> 10 000 ₽" in rendered
+    assert "<b>🤖 Разбор:</b> Бот &lt;aiogram&gt; &amp; БД" in rendered
     assert "<script>" not in rendered
     assert "&lt;script&gt;" in rendered
-    assert "💬 <b>Черновик отклика</b> (тапните, чтобы скопировать):" in rendered
-    assert "<code>Привет! Сделаю бота на &lt;aiogram&gt; &amp; SQLite. Какая нагрузка ожидается?</code>" in rendered
+    assert "<code>" not in rendered
     assert len(rendered) <= TELEGRAM_MAX_HTML_LENGTH
 
     # Yellow & red traffic lights
@@ -366,7 +365,7 @@ def test_notifier_formatting_escaping_and_buttons() -> None:
     rendered_red = format_order_html(item, fit_level="red", fit_reason="Правка legacy")
     assert rendered_red.startswith("🔴 Правка legacy\n")
 
-    # Telegram 4096-char hard limit with heavy HTML escaping preserves header, summary, and draft
+    # Telegram 4096-char hard limit with heavy HTML escaping preserves header and summary
     huge_item = OrderItem(
         source_type="rss",
         source_title="Биржа",
@@ -376,23 +375,32 @@ def test_notifier_formatting_escaping_and_buttons() -> None:
     )
     rendered_huge = format_order_html(
         huge_item,
-        summary="Краткая суть заказа",
+        summary="Краткий разбор задачи и сложности",
         max_text_length=4000,
         fit_level="green",
         fit_reason="Отличный проект",
-        reply_draft="Короткий черновик отклика. Когда стартуем?",
     )
     assert len(rendered_huge) <= TELEGRAM_MAX_HTML_LENGTH
     assert rendered_huge.startswith("🟢 Отличный проект\n")
-    assert "<b>Суть:</b> Краткая суть заказа" in rendered_huge
-    assert "<code>Короткий черновик отклика. Когда стартуем?</code>" in rendered_huge
+    assert "<b>🤖 Разбор:</b> Краткий разбор задачи и сложности" in rendered_huge
 
-    # Exactly ONE inline button "Открыть заказ" (no "Написать автору")
-    markup = build_reply_markup(item)
-    assert markup is not None
-    buttons = markup["inline_keyboard"][0]
-    assert len(buttons) == 1
-    assert buttons[0] == {"text": "Открыть заказ", "url": "https://t.me/testchat/10"}
+    # Inline buttons: Open Order URL + optional Copy Reply (copy_text <= 256 chars)
+    markup_url_only = build_reply_markup(item)
+    assert markup_url_only == {
+        "inline_keyboard": [[{"text": "🔗 Открыть заказ", "url": "https://t.me/testchat/10"}]]
+    }
+
+    long_draft = "Привет! " + ("Соберу бота на aiogram с БД. " * 20)
+    markup_both = build_reply_markup(item, reply_draft=long_draft)
+    assert markup_both is not None
+    assert len(markup_both["inline_keyboard"]) == 2
+    assert markup_both["inline_keyboard"][0][0] == {
+        "text": "🔗 Открыть заказ",
+        "url": "https://t.me/testchat/10",
+    }
+    copy_btn = markup_both["inline_keyboard"][1][0]
+    assert copy_btn["text"] == "📋 Скопировать отклик"
+    assert len(copy_btn["copy_text"]["text"]) <= 256
 
     no_btn_item = OrderItem(
         source_type="rss",

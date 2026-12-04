@@ -75,47 +75,47 @@ def format_order_html(
             header_lines.append(emoji)
 
     header_lines.append(f"<b>📌 {html.escape(item.source_title, quote=False)}</b>")
-    if summary and summary.strip():
-        header_lines.append(f"<b>Суть:</b> {html.escape(summary.strip(), quote=False)}")
     if budget and budget.strip():
         header_lines.append(f"<b>Бюджет:</b> {html.escape(budget.strip(), quote=False)}")
+    if summary and summary.strip():
+        header_lines.append(f"<b>🤖 Разбор:</b> {html.escape(summary.strip(), quote=False)}")
     header = "\n".join(header_lines)
 
-    footer = ""
-    if reply_draft and reply_draft.strip():
-        draft_prefix = "💬 <b>Черновик отклика</b> (тапните, чтобы скопировать):\n<code>"
-        draft_suffix = "</code>"
-        # Reserve space for header + minimal separator; cap draft if it alone is huge
-        max_draft_escaped = max(
-            0,
-            TELEGRAM_MAX_HTML_LENGTH - len(header) - len(draft_prefix) - len(draft_suffix) - 4,
-        )
-        escaped_draft = _truncate_for_html_budget(
-            reply_draft.strip(),
-            len(reply_draft.strip()),
-            max_draft_escaped,
-        )
-        if escaped_draft:
-            footer = f"{draft_prefix}{escaped_draft}{draft_suffix}"
-
-    # Calculate remaining HTML budget for order body (preserving header & reply_draft)
-    separator_overhead = 2 + (2 if footer else 0)
-    remaining_for_body = TELEGRAM_MAX_HTML_LENGTH - len(header) - len(footer) - separator_overhead
+    # Calculate remaining HTML budget for order body (preserving header & AI breakdown)
+    remaining_for_body = TELEGRAM_MAX_HTML_LENGTH - len(header) - 2
     escaped_body = _truncate_for_html_budget(item.text, max_text_length, remaining_for_body)
 
     parts = [header]
     if escaped_body:
         parts.append(escaped_body)
-    if footer:
-        parts.append(footer)
     return "\n\n".join(parts)
 
 
-def build_reply_markup(item: OrderItem) -> dict[str, Any] | None:
-    """Build inline keyboard with a single URL button to open the original order."""
+TELEGRAM_COPY_TEXT_MAX = 256
+
+
+def build_reply_markup(
+    item: OrderItem,
+    reply_draft: str | None = None,
+) -> dict[str, Any] | None:
+    """Build inline keyboard with Open Order URL button and optional Copy Reply button."""
+    rows: list[list[dict[str, Any]]] = []
     if item.url and item.url.startswith(("http://", "https://")):
-        return {"inline_keyboard": [[{"text": "Открыть заказ", "url": item.url}]]}
-    return None
+        rows.append([{"text": "🔗 Открыть заказ", "url": item.url}])
+    if reply_draft and reply_draft.strip():
+        copy_payload = truncate_text(reply_draft.strip(), TELEGRAM_COPY_TEXT_MAX)
+        if copy_payload:
+            rows.append(
+                [
+                    {
+                        "text": "📋 Скопировать отклик",
+                        "copy_text": {"text": copy_payload},
+                    }
+                ]
+            )
+    if not rows:
+        return None
+    return {"inline_keyboard": rows}
 
 
 def format_order_console(
@@ -260,7 +260,7 @@ class TelegramNotifier:
             fit_reason=fit_reason,
             reply_draft=reply_draft,
         )
-        reply_markup = build_reply_markup(item)
+        reply_markup = build_reply_markup(item, reply_draft=reply_draft)
         return await self._send_html(html_text, reply_markup=reply_markup)
 
     async def send_critical_alert(
