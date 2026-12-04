@@ -225,6 +225,21 @@
         "target": "@n8n_ru",
         "title": "n8n russian",
         "enabled": true
+      },
+      {
+        "target": "@web3hiring",
+        "title": "Web3 Jobs",
+        "enabled": true
+      },
+      {
+        "target": "@cryptojobslist",
+        "title": "CryptoJobsList | Web3 Jobs",
+        "enabled": true
+      },
+      {
+        "target": "@ai_jobs_board",
+        "title": "Remote AI Jobs & ML",
+        "enabled": true
       }
     ],
     "pause_between_chats_sec": [2.0, 4.0],
