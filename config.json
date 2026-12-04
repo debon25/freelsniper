@@ -105,6 +105,51 @@
         "target": "@jc_it",
         "title": "Jobs Code: IT вакансии",
         "enabled": true
+      },
+      {
+        "target": "@chat_marketplace_mb",
+        "title": "Чат для селлеров: WB, Озон, Яндекс Маркет",
+        "enabled": true
+      },
+      {
+        "target": "@remote_it_work",
+        "title": "ВАКАНСИИ УДАЛЕНКА НОВИЧКИ",
+        "enabled": true
+      },
+      {
+        "target": "@marketplacejob",
+        "title": "Работа на маркетплейсах",
+        "enabled": true
+      },
+      {
+        "target": "@nocode_jobs",
+        "title": "No-code Jobs!",
+        "enabled": true
+      },
+      {
+        "target": "@FL_StarBot",
+        "title": "Бот: Ассистент Фрилансера",
+        "enabled": true
+      },
+      {
+        "target": "@Freelance_find_bot",
+        "title": "Бот: Freelance assistant",
+        "enabled": true
+      },
+      {
+        "target": "@Zafyr_bot",
+        "title": "Бот: Zafyr",
+        "enabled": true
+      },
+      {
+        "target": "@golubin_bot",
+        "title": "Бот: Golubin",
+        "enabled": true
+      },
+      {
+        "target": "@LeadRadarBot",
+        "title": "Бот: LeadRadar",
+        "enabled": true
       }
     ],
     "pause_between_chats_sec": [2.0, 4.0],

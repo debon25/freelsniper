@@ -5,6 +5,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import logging
 import random
+import re
 from typing import Any
 
 from telethon import TelegramClient
@@ -64,7 +65,30 @@ def _parse_target(target: str) -> str | int:
     return cleaned
 
 
-def _build_message_url(entity: Any, message_id: int) -> str | None:
+_URL_IN_TEXT_RE = re.compile(r"https?://[^\s<>\"'\)\]]+")
+
+
+def _extract_bot_order_url(msg: Any, text: str, bot_username: str | None) -> str | None:
+    """Extract the first http(s) URL from a bot message's inline buttons or text."""
+    reply_markup = getattr(msg, "reply_markup", None)
+    rows = getattr(reply_markup, "rows", None) if reply_markup is not None else None
+    if rows:
+        for row in rows:
+            for btn in getattr(row, "buttons", None) or []:
+                btn_url = getattr(btn, "url", None)
+                if isinstance(btn_url, str) and btn_url.startswith(("http://", "https://")):
+                    return btn_url
+    match = _URL_IN_TEXT_RE.search(text)
+    if match:
+        return match.group(0).rstrip(".,;:")
+    if bot_username:
+        return f"https://t.me/{bot_username}"
+    return None
+
+
+def _build_message_url(entity: Any, message_id: int, msg: Any = None, text: str = "") -> str | None:
+    if isinstance(entity, User):
+        return _extract_bot_order_url(msg, text, getattr(entity, "username", None))
     username = getattr(entity, "username", None)
     if username:
         return f"https://t.me/{username}/{message_id}"
@@ -127,8 +151,12 @@ async def _fetch_single_chat(
     cutoff = datetime.now(timezone.utc) - timedelta(hours=tg_cfg.initial_max_age_hours)
     items: list[OrderItem] = []
 
+    is_user_dialog = isinstance(entity, User)
+
     # Process oldest to newest for natural notification order
     for msg in reversed(raw_messages):
+        if is_user_dialog and getattr(msg, "out", False):
+            continue
         text = (getattr(msg, "raw_text", None) or getattr(msg, "message", None) or "").strip()
         if not text:
             continue
@@ -147,7 +175,7 @@ async def _fetch_single_chat(
                 source_title=chat_cfg.title,
                 item_id=f"{chat_cfg.target}:{msg.id}",
                 text=text,
-                url=_build_message_url(entity, int(msg.id)),
+                url=_build_message_url(entity, int(msg.id), msg=msg, text=text),
                 author_username=author_username,
                 published_at=msg_date,
             )
