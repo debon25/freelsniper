@@ -832,3 +832,29 @@ def test_web_boards_sources_parsing(tmp_path: Path) -> None:
     assert on_items[0].url == "https://s.onliner.by/tasks/1458984"
     assert "200 р." in on_items[0].text
     assert on_items[0].published_at == now - timedelta(minutes=15)
+
+
+def test_english_order_badge_in_card() -> None:
+    from src.notifier import is_english_order
+
+    en_item = OrderItem(
+        source_type="telegram",
+        source_title="Web3 Jobs",
+        item_id="@web3hiring:1",
+        text="Looking for a Python developer to build a Telegram bot with aiogram and SQLite. Budget $200.",
+        url="https://t.me/web3hiring/1",
+    )
+    assert is_english_order(en_item.text) is True
+    html_en = format_order_html(en_item, fit_level="green", fit_reason="2/10 — простой бот")
+    assert "<b>📌 🇬🇧 EN · Web3 Jobs</b>" in html_en
+
+    ru_item = OrderItem(
+        source_type="telegram",
+        source_title="Python Job",
+        item_id="@job_python:1",
+        text="Нужен Telegram-бот на Python aiogram с базой данных для приема заявок.",
+        url="https://t.me/job_python/1",
+    )
+    assert is_english_order(ru_item.text) is False
+    html_ru = format_order_html(ru_item, fit_level="green", fit_reason="2/10 — простой бот")
+    assert "🇬🇧 EN" not in html_ru

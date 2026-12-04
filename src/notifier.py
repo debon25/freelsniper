@@ -110,6 +110,14 @@ def _truncate_for_html_budget(text: str, max_chars: int, max_escaped_len: int) -
     return escaped
 
 
+def is_english_order(text: str) -> bool:
+    """Return True if order text is predominantly in English (Latin letters >= 65%)."""
+    latin = sum(1 for ch in text if ("a" <= ch <= "z") or ("A" <= ch <= "Z"))
+    cyrillic = sum(1 for ch in text if ("\u0400" <= ch <= "\u04ff"))
+    total = latin + cyrillic
+    return latin >= 20 and total > 0 and (latin / total) >= 0.65
+
+
 def format_order_html(
     item: OrderItem,
     summary: str | None = None,
@@ -141,8 +149,9 @@ def format_order_html(
     if line1_parts:
         header_lines.append(" · ".join(line1_parts))
 
-    # Line 2: Source + Freshness
-    source_line = f"<b>📌 {html.escape(item.source_title, quote=False)}</b>"
+    # Line 2: Language badge (if English) + Source + Freshness
+    lang_prefix = "🇬🇧 EN · " if is_english_order(item.text) else ""
+    source_line = f"<b>📌 {lang_prefix}{html.escape(item.source_title, quote=False)}</b>"
     freshness, _ = format_freshness(item.published_at, now_utc=now_utc)
     if freshness:
         source_line += f" · {freshness}"
