@@ -1,0 +1,258 @@
+"""Passive Telegram message collector using Telethon + StringSession."""
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+import logging
+import random
+from typing import Any
+
+from telethon import TelegramClient
+from telethon.errors import (
+    AuthKeyDuplicatedError,
+    AuthKeyUnregisteredError,
+    ChannelPrivateError,
+    ChatAdminRequiredError,
+    FloodWaitError,
+    PeerIdInvalidError,
+    RPCError,
+    SessionExpiredError,
+    SessionRevokedError,
+    UnauthorizedError,
+    UserDeactivatedBanError,
+    UserDeactivatedError,
+    UsernameInvalidError,
+    UsernameNotOccupiedError,
+)
+from telethon.sessions import StringSession
+from telethon.tl.types import User
+
+from .config import EnvSettings, OrderItem, TelegramChatConfig, TelegramConfig
+from .filters import extract_contact_username
+from .state import StateStore
+
+log = logging.getLogger(__name__)
+
+_CRITICAL_AUTH_ERRORS = (
+    AuthKeyUnregisteredError,
+    AuthKeyDuplicatedError,
+    SessionRevokedError,
+    SessionExpiredError,
+    UserDeactivatedError,
+    UserDeactivatedBanError,
+    UnauthorizedError,
+)
+
+_SKIPPABLE_CHAT_ERRORS = (
+    ChannelPrivateError,
+    ChatAdminRequiredError,
+    UsernameNotOccupiedError,
+    UsernameInvalidError,
+    PeerIdInvalidError,
+    ValueError,
+)
+
+
+class CriticalTelegramError(RuntimeError):
+    """Raised when Telegram session is invalid, revoked, or banned."""
+
+
+def _parse_target(target: str) -> str | int:
+    cleaned = target.strip()
+    if cleaned.lstrip("-").isdigit():
+        return int(cleaned)
+    return cleaned
+
+
+def _build_message_url(entity: Any, message_id: int) -> str | None:
+    username = getattr(entity, "username", None)
+    if username:
+        return f"https://t.me/{username}/{message_id}"
+    entity_id = getattr(entity, "id", None)
+    if entity_id is not None:
+        internal_id = str(entity_id).removeprefix("-100")
+        if internal_id.isdigit():
+            return f"https://t.me/c/{internal_id}/{message_id}"
+    return None
+
+
+async def _extract_author_username(
+    msg: Any,
+    text: str,
+    chat_username: str | None,
+) -> str | None:
+    sender = getattr(msg, "sender", None)
+    if sender is None:
+        try:
+            sender = await msg.get_sender()
+        except Exception:
+            sender = None
+
+    if isinstance(sender, User) and getattr(sender, "username", None):
+        return str(sender.username).lstrip("@")
+
+    return extract_contact_username(text, exclude_username=chat_username)
+
+
+async def _fetch_single_chat(
+    client: TelegramClient,
+    chat_cfg: TelegramChatConfig,
+    tg_cfg: TelegramConfig,
+    state: StateStore,
+) -> list[OrderItem]:
+    entity = await client.get_entity(_parse_target(chat_cfg.target))
+    chat_username = getattr(entity, "username", None)
+    last_id = state.get_telegram_last_id(chat_cfg.target)
+
+    raw_messages: list[Any] = []
+    if last_id is None:
+        # Cold start: fetch last N messages, keep only those within initial_max_age_hours
+        async for msg in client.iter_messages(entity, limit=tg_cfg.initial_fetch_limit):
+            raw_messages.append(msg)
+    else:
+        async for msg in client.iter_messages(
+            entity,
+            min_id=last_id,
+            limit=tg_cfg.max_messages_per_chat,
+        ):
+            raw_messages.append(msg)
+
+    if not raw_messages:
+        return []
+
+    max_id = max(int(m.id) for m in raw_messages if getattr(m, "id", None) is not None)
+    if max_id > 0:
+        state.set_telegram_last_id(chat_cfg.target, max_id)
+
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=tg_cfg.initial_max_age_hours)
+    items: list[OrderItem] = []
+
+    # Process oldest to newest for natural notification order
+    for msg in reversed(raw_messages):
+        text = (getattr(msg, "raw_text", None) or getattr(msg, "message", None) or "").strip()
+        if not text:
+            continue
+
+        msg_date: datetime | None = getattr(msg, "date", None)
+        if msg_date is not None and msg_date.tzinfo is None:
+            msg_date = msg_date.replace(tzinfo=timezone.utc)
+
+        if last_id is None and msg_date is not None and msg_date < cutoff:
+            continue
+
+        author_username = await _extract_author_username(msg, text, chat_username)
+        items.append(
+            OrderItem(
+                source_type="telegram",
+                source_title=chat_cfg.title,
+                item_id=f"{chat_cfg.target}:{msg.id}",
+                text=text,
+                url=_build_message_url(entity, int(msg.id)),
+                author_username=author_username,
+                published_at=msg_date,
+            )
+        )
+
+    return items
+
+
+async def fetch_telegram_items(
+    tg_cfg: TelegramConfig,
+    env: EnvSettings,
+    state: StateStore,
+) -> list[OrderItem]:
+    """Collect new messages from enabled Telegram chats passively."""
+    enabled_chats = [c for c in tg_cfg.chats if c.enabled]
+    if not enabled_chats:
+        log.info("No enabled Telegram chats in config; skipping Telegram.")
+        return []
+
+    if not env.has_telegram_credentials:
+        log.warning(
+            "Telegram credentials (TG_API_ID, TG_API_HASH, TG_STRING_SESSION) are not set; "
+            "skipping Telegram source."
+        )
+        return []
+
+    assert env.tg_api_id is not None
+    assert env.tg_api_hash is not None
+    assert env.tg_string_session is not None
+
+    try:
+        session = StringSession(env.tg_string_session)
+    except Exception as exc:
+        raise CriticalTelegramError(f"Invalid TG_STRING_SESSION format: {exc}") from exc
+
+    client = TelegramClient(session, env.tg_api_id, env.tg_api_hash)
+    all_items: list[OrderItem] = []
+    try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            raise CriticalTelegramError(
+                "Telegram сессия не авторизована (отозвана или устарела). "
+                "Перевыпустите TG_STRING_SESSION через generate_session.py."
+            )
+
+        lo, hi = tg_cfg.pause_between_chats_sec
+        for idx, chat_cfg in enumerate(enabled_chats):
+            if idx > 0 and hi > 0:
+                await asyncio.sleep(random.uniform(lo, hi))
+
+            for attempt in range(2):
+                try:
+                    chat_items = await _fetch_single_chat(client, chat_cfg, tg_cfg, state)
+                    log.info(
+                        "Telegram chat '%s' (%s): %d new message(s).",
+                        chat_cfg.title,
+                        chat_cfg.target,
+                        len(chat_items),
+                    )
+                    all_items.extend(chat_items)
+                    break
+                except _CRITICAL_AUTH_ERRORS as exc:
+                    raise CriticalTelegramError(
+                        f"Критическая ошибка Telegram ({type(exc).__name__}): {exc}"
+                    ) from exc
+                except FloodWaitError as exc:
+                    wait_sec = int(getattr(exc, "seconds", 0))
+                    if attempt == 0 and wait_sec <= 60:
+                        log.warning(
+                            "FloodWait %ds on '%s'; sleeping and retrying once.",
+                            wait_sec,
+                            chat_cfg.target,
+                        )
+                        await asyncio.sleep(wait_sec + 1)
+                        continue
+                    log.warning(
+                        "FloodWait %ds on '%s' is too long; skipping chat.",
+                        wait_sec,
+                        chat_cfg.target,
+                    )
+                    break
+                except _SKIPPABLE_CHAT_ERRORS as exc:
+                    log.warning(
+                        "Cannot access Telegram chat '%s' (%s): %s. Skipping.",
+                        chat_cfg.title,
+                        chat_cfg.target,
+                        exc,
+                    )
+                    break
+                except RPCError as exc:
+                    log.warning(
+                        "Telegram RPC error on '%s' (%s): %s. Skipping.",
+                        chat_cfg.title,
+                        chat_cfg.target,
+                        exc,
+                    )
+                    break
+    except _CRITICAL_AUTH_ERRORS as exc:
+        raise CriticalTelegramError(
+            f"Критическая ошибка Telegram ({type(exc).__name__}): {exc}"
+        ) from exc
+    finally:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+
+    return all_items
