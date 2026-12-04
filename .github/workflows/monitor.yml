@@ -2,16 +2,27 @@ name: Freelance Order Monitor
 
 on:
   schedule:
-    - cron: '*/5 * * * *'
+    # Страховочный запуск раз в 6 часов на случай обрыва цепочки смен
+    - cron: '17 */6 * * *'
   workflow_dispatch:
     inputs:
       dry_run:
-        description: 'Тестовый запуск (без отправки в Telegram и без сохранения состояния)'
+        description: 'Тестовый разовый запуск (без отправки в Telegram и без сохранения состояния)'
         type: boolean
         default: false
+      shift_minutes:
+        description: 'Длительность смены в минутах (300 = 5 часов 24/7, 0 = разовый прогон)'
+        type: choice
+        options: ['300', '0', '5']
+        default: '300'
+      continue_chain:
+        description: 'Запустить следующую смену автоматически после окончания текущей'
+        type: boolean
+        default: true
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: freelance-monitor-singleton
@@ -20,7 +31,7 @@ concurrency:
 jobs:
   monitor:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 340
     env:
       PYTHONUTF8: '1'
     steps:
@@ -32,11 +43,13 @@ jobs:
         with:
           python-version: '3.12'
           cache: 'pip'
+          cache-dependency-path: 'requirements.txt'
 
       - name: Install dependencies
         run: python -m pip install --upgrade pip && python -m pip install -r requirements.txt
 
-      - name: Run monitor
+      - name: Run monitor shift
+        id: monitor
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
@@ -48,7 +61,23 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           if [ "${{ inputs.dry_run }}" = "true" ]; then
-            python -m src.main --dry-run
+            python -u -m src.main --dry-run --shift-minutes 0
           else
-            python -m src.main
+            SHIFT_MIN="${{ inputs.shift_minutes || '300' }}"
+            python -u -m src.main --shift-minutes "$SHIFT_MIN" --day-interval 180 --night-interval 3600 --tz-offset 3
           fi
+
+      - name: Start next shift
+        if: always() && !cancelled() && steps.monitor.outcome == 'success' && inputs.dry_run != true && (github.event_name != 'workflow_dispatch' || inputs.continue_chain)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          sleep 15
+          for attempt in 1 2 3; do
+            if gh workflow run monitor.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f shift_minutes=300 -f continue_chain=true; then
+              exit 0
+            fi
+            sleep 10
+          done
+          exit 1

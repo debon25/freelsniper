@@ -463,3 +463,19 @@ def test_rss_parsing_and_html_cleaning(tmp_path: Path) -> None:
     assert items[0].author_username == "boss_client"
     assert "<p>" not in items[0].text
     assert "Telegram-bot on Python" in items[0].text
+
+
+def test_compute_sleep_seconds_day_and_night() -> None:
+    from datetime import datetime, timezone
+    from src.main import compute_sleep_seconds
+
+    # 14:00 UTC+3 (11:00 UTC) -> day interval 180s
+    assert compute_sleep_seconds(datetime(2026, 12, 5, 11, 0, tzinfo=timezone.utc)) == 180
+    # 01:30 UTC+3 (22:30 UTC) -> still day interval 180s
+    assert compute_sleep_seconds(datetime(2026, 12, 4, 22, 30, tzinfo=timezone.utc)) == 180
+    # 03:00 UTC+3 (00:00 UTC) -> night interval 3600s
+    assert compute_sleep_seconds(datetime(2026, 12, 5, 0, 0, tzinfo=timezone.utc)) == 3600
+    # 08:40 UTC+3 (05:40 UTC) -> capped to 20 min (1200s) until 09:00
+    assert compute_sleep_seconds(datetime(2026, 12, 5, 5, 40, tzinfo=timezone.utc)) == 1200
+    # 09:00 UTC+3 (06:00 UTC) -> day interval 180s
+    assert compute_sleep_seconds(datetime(2026, 12, 5, 6, 0, tzinfo=timezone.utc)) == 180
