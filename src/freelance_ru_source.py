@@ -1,6 +1,7 @@
 """HTML collector for Freelance.ru open tasks (https://freelance.ru/task)."""
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import logging
 import re
 
@@ -21,6 +22,7 @@ _TITLE_LINK_RE = re.compile(
 )
 _DESC_RE = re.compile(r'<p class="task-card__desc"[^>]*>(.*?)</p>', flags=re.DOTALL)
 _BUDGET_RE = re.compile(r'<div class="task-card__budget"[^>]*>(.*?)</div>', flags=re.DOTALL)
+_DATE_TITLE_RE = re.compile(r'class="task-card__foot-item"\s+title="(\d{2}\.\d{2}\.\d{4}\s+\d{2}:\d{2})"')
 
 
 def parse_freelance_ru_html(
@@ -51,6 +53,15 @@ def parse_freelance_ru_html(
         if not full_text:
             continue
 
+        published_at: datetime | None = None
+        date_m = _DATE_TITLE_RE.search(card_html)
+        if date_m:
+            try:
+                dt = datetime.strptime(date_m.group(1), "%d.%m.%Y %H:%M")
+                published_at = dt.replace(tzinfo=timezone(timedelta(hours=3))).astimezone(timezone.utc)
+            except ValueError:
+                published_at = None
+
         items.append(
             OrderItem(
                 source_type="rss",
@@ -58,6 +69,7 @@ def parse_freelance_ru_html(
                 item_id=f"{FREELANCE_RU_URL}|{task_id}",
                 text=full_text,
                 url=f"https://freelance.ru{rel_url}",
+                published_at=published_at,
                 title=title or None,
             )
         )

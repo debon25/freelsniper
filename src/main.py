@@ -111,10 +111,21 @@ async def _run_one_cycle(
 
     sent_count = 0
     dup_count = 0
+    stale_rejected = 0
     l1_rejected = 0
     l2_rejected = 0
+    stale_cutoff = datetime.now(timezone.utc) - timedelta(hours=36)
 
     for item in collected:
+        if item.published_at is not None:
+            pub = item.published_at
+            if pub.tzinfo is None:
+                pub = pub.replace(tzinfo=timezone.utc)
+            if pub < stale_cutoff:
+                stale_rejected += 1
+                _mark_rss_item_seen(item, state)
+                continue
+
         text_hash = compute_text_hash(item.text)
         canonical_hash = compute_canonical_hash(item.url, text=item.text)
         if state.is_hash_seen(text_hash) or (
@@ -163,10 +174,11 @@ async def _run_one_cycle(
                 await asyncio.sleep(0.35)
 
     log.info(
-        "Run summary: collected=%d sent=%d duplicates=%d l1_rejected=%d l2_rejected=%d dry_run=%s",
+        "Run summary: collected=%d sent=%d duplicates=%d stale=%d l1_rejected=%d l2_rejected=%d dry_run=%s",
         len(collected),
         sent_count,
         dup_count,
+        stale_rejected,
         l1_rejected,
         l2_rejected,
         dry_run,
