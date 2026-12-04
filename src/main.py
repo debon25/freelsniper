@@ -12,13 +12,20 @@ import time
 import httpx
 
 from .config import AppConfig, EnvSettings, OrderItem, load_config, load_env
-from .filters import check_level1, check_level2_gemini, compute_text_hash, extract_budget
+from .filters import (
+    check_level1,
+    check_level2_gemini,
+    compute_canonical_hash,
+    compute_text_hash,
+    extract_budget,
+)
 from .freelance_ru_source import fetch_freelance_ru_items
 from .notifier import TelegramNotifier
 from .rss_source import fetch_rss_items
 from .state import GitHubStateSync, StateError, StateStore
-from .telegram_source import CriticalTelegramError, fetch_telegram_items
+from .telegram_source import CriticalTelegramError, TelegramCollector
 from .telegram_web_source import fetch_telegram_web_items
+from .web_boards_source import fetch_web_boards_items
 
 log = logging.getLogger("freelance_monitor")
 
@@ -68,7 +75,9 @@ async def _run_one_cycle(
     state: StateStore,
     notifier: TelegramNotifier,
     http_client: httpx.AsyncClient,
+    tg_collector: TelegramCollector | None,
     dry_run: bool,
+    tz_offset_hours: int = 3,
 ) -> None:
     removed = state.prune(ttl_days=cfg.dedup.ttl_days)
     if removed:
@@ -76,9 +85,9 @@ async def _run_one_cycle(
 
     collected: list[OrderItem] = []
 
-    if env.has_telegram_credentials:
+    if tg_collector is not None and env.has_telegram_credentials:
         try:
-            tg_items = await fetch_telegram_items(cfg.telegram, env, state)
+            tg_items = await tg_collector.fetch_items(state)
             collected.extend(tg_items)
             state.clear_critical_alert("telegram_auth")
         except CriticalTelegramError as exc:
@@ -95,6 +104,9 @@ async def _run_one_cycle(
     freelance_ru_items = await fetch_freelance_ru_items(state, client=http_client)
     collected.extend(freelance_ru_items)
 
+    web_board_items = await fetch_web_boards_items(state, client=http_client)
+    collected.extend(web_board_items)
+
     log.info("Total collected candidates: %d", len(collected))
 
     sent_count = 0
@@ -104,7 +116,10 @@ async def _run_one_cycle(
 
     for item in collected:
         text_hash = compute_text_hash(item.text)
-        if state.is_hash_seen(text_hash):
+        canonical_hash = compute_canonical_hash(item.url, text=item.text)
+        if state.is_hash_seen(text_hash) or (
+            canonical_hash is not None and state.is_hash_seen(canonical_hash)
+        ):
             dup_count += 1
             _mark_rss_item_seen(item, state)
             continue
@@ -134,10 +149,15 @@ async def _run_one_cycle(
             fit_level=l2.fit_level,
             fit_reason=l2.fit_reason,
             reply_draft=l2.reply_draft,
+            used_llm=l2.used_llm,
+            llm_enabled=cfg.llm.enabled,
+            tz_offset_hours=tz_offset_hours,
         )
         if delivered:
             sent_count += 1
             state.mark_hash_seen(text_hash)
+            if canonical_hash is not None:
+                state.mark_hash_seen(canonical_hash)
             _mark_rss_item_seen(item, state)
             if not dry_run:
                 await asyncio.sleep(0.35)
@@ -173,8 +193,15 @@ async def run_monitor(args: argparse.Namespace) -> int:
     http_client = httpx.AsyncClient(
         timeout=httpx.Timeout(20.0),
         follow_redirects=True,
-        headers={"User-Agent": "Mozilla/5.0 (compatible; FreelanceMonitor/1.0)"},
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            ),
+            "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
+        },
     )
+    tg_collector = TelegramCollector(cfg.telegram, env) if env.has_telegram_credentials else None
 
     stop_requested = False
 
@@ -205,19 +232,33 @@ async def run_monitor(args: argparse.Namespace) -> int:
             if shift_seconds > 0:
                 log.info("=== Shift cycle #%d ===", cycle_num)
 
-            await _run_one_cycle(cfg, env, state, notifier, http_client, dry_run=args.dry_run)
+            try:
+                await _run_one_cycle(
+                    cfg,
+                    env,
+                    state,
+                    notifier,
+                    http_client,
+                    tg_collector,
+                    dry_run=args.dry_run,
+                    tz_offset_hours=args.tz_offset,
+                )
+            except Exception as exc:
+                log.exception("Unexpected error in cycle #%d: %s", cycle_num, exc)
+                if shift_seconds <= 0:
+                    return 1
 
             if not args.dry_run:
                 saved = state.save()
                 if saved:
                     log.info("Local state saved (sequence=%d).", state.sequence)
-                    if gh_sync is not None:
-                        try:
-                            await gh_sync.publish()
-                        except StateError as exc:
-                            if shift_seconds <= 0:
-                                raise
-                            log.warning("Remote state publish deferred: %s", exc)
+                if gh_sync is not None:
+                    try:
+                        await gh_sync.publish()
+                    except StateError as exc:
+                        if shift_seconds <= 0:
+                            raise
+                        log.warning("Remote state publish deferred: %s", exc)
 
             if shift_seconds <= 0 or args.dry_run or stop_requested:
                 break
@@ -254,6 +295,8 @@ async def run_monitor(args: argparse.Namespace) -> int:
         log.error("State error (fail-closed): %s", exc)
         return 1
     finally:
+        if tg_collector is not None:
+            await tg_collector.close()
         await http_client.aclose()
         await notifier.close()
         if gh_sync is not None:

@@ -47,7 +47,7 @@ class _HTMLTextExtractor(HTMLParser):
             self._parts.append(data)
 
     def get_text(self) -> str:
-        raw = "".join(self._parts)
+        raw = "".join(self._parts).replace("\xa0", " ")
         lines = [_LINE_SPACES_RE.sub(" ", line).strip() for line in raw.splitlines()]
         joined = "\n".join(lines)
         return _MULTI_NEWLINE_RE.sub("\n\n", joined).strip()
@@ -152,7 +152,13 @@ async def fetch_rss_items(
     http = client or httpx.AsyncClient(
         timeout=httpx.Timeout(20.0),
         follow_redirects=True,
-        headers={"User-Agent": "Mozilla/5.0 (compatible; FreelanceMonitor/1.0)"},
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            ),
+            "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
+        },
     )
 
     all_items: list[OrderItem] = []
@@ -163,7 +169,8 @@ async def fetch_rss_items(
                 if resp.status_code != 200:
                     log.warning("RSS feed '%s' returned HTTP %d; skipping.", feed.name, resp.status_code)
                     continue
-                is_cold_start = feed.url not in state.rss_seen
+                feed_prefix = f"{feed.url.strip()}|"
+                is_cold_start = not any(k.startswith(feed_prefix) for k in state.rss_seen)
                 feed_items = parse_rss_bytes(
                     resp.content,
                     feed,

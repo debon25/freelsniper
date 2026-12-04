@@ -214,5 +214,65 @@
     "text": "Ребят, посоветуйте готовый сервис аналитики для селлеров Озон — кто чем пользуется, MPStats или Маяк?",
     "expected_pass": false,
     "note": "Бизнес-чат селлеров: поиск готового SaaS-сервиса, не разработка"
+  },
+  {
+    "id": "ua_currency_uah",
+    "text": "Нужен Telegram-бот для интернет-магазина на Python, бюджет 8000 грн, интеграция с Новой Почтой.",
+    "expected_pass": false,
+    "note": "UA-заказ: валюта грн + Новая Почта"
+  },
+  {
+    "id": "ua_language_specific",
+    "text": "Потрібен парсер сайту на Python, який щодня збирає ціни з українських інтернет-магазинів та відправляє їх у Telegram-бот.",
+    "expected_pass": false,
+    "note": "UA-заказ: специфичные украинские буквы ї/є"
+  },
+  {
+    "id": "ua_city_context_cases",
+    "text": "Ищу разработчика Telegram-бота в Одессе для локальной доставки еды, интеграция с сайтом.",
+    "expected_pass": false,
+    "note": "UA-заказ: город Украины в падеже с предлогом («в Одессе»)"
+  },
+  {
+    "id": "ua_horoshop_liqpay",
+    "text": "Нужен скрипт выгрузки товаров на Хорошоп и подключение оплаты LiqPay к Telegram-боту.",
+    "expected_pass": false,
+    "note": "UA-заказ: маркеры Хорошоп и LiqPay"
+  },
+  {
+    "id": "by_belarusian_i_pass",
+    "text": "Патрэбны просты Telegram-бот на Python для запісу кліентаў у Мінску, бюджэт дамоўны.",
+    "expected_pass": true,
+    "note": "Регрессия РБ: белорусское «і» НЕ должно резаться UA-фильтром"
+  },
+  {
+    "id": "ru_kievskaya_metro_pass",
+    "text": "Нужен Telegram-бот для записи клиентов в наш салон у м. Киевская (Москва), уведомления в группу.",
+    "expected_pass": true,
+    "note": "Регрессия РФ: «м. Киевская» НЕ должно резаться UA-фильтром"
+  },
+  {
+    "id": "ru_tilda_webhook_bot_pass",
+    "text": "Нужен Telegram-бот на Python, который будет принимать заявки с нашего сайта на Tilda через webhook и писать в Google Таблицу.",
+    "expected_pass": true,
+    "note": "Регрессия L1: бот + webhook с Tilda должен проходить на оценку Gemini"
+  },
+  {
+    "id": "ru_figma_mini_app_pass",
+    "text": "Есть готовый макет Telegram Mini App в Figma, нужен Python-разработчик собрать мини-апп и бота с БД.",
+    "expected_pass": true,
+    "note": "Регрессия L1: разработка Mini App по макету из Figma должна проходить"
+  },
+  {
+    "id": "ru_office_sales_bot_pass",
+    "text": "Нужен простой Telegram-бот для записи клиентов в офис продаж и отправки уведомлений менеджерам.",
+    "expected_pass": true,
+    "note": "Регрессия L1: «запись в офис продаж» — не вакансия в офис"
+  },
+  {
+    "id": "remote_senior_gross_vacancy",
+    "text": "Ищем Senior Python Developer на удалёнку, вилка 300 000 руб gross, грейд Middle+/Senior, продуктовая команда.",
+    "expected_pass": false,
+    "note": "Удалённая штатная IT-вакансия (Senior + gross + грейд)"
   }
 ]

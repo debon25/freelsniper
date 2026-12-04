@@ -68,7 +68,7 @@ jobs:
           fi
 
       - name: Start next shift
-        if: always() && !cancelled() && steps.monitor.outcome == 'success' && inputs.dry_run != true && (github.event_name != 'workflow_dispatch' || inputs.continue_chain)
+        if: always() && !cancelled() && steps.monitor.outcome == 'success' && inputs.dry_run != true && inputs.shift_minutes != '0' && (github.event_name != 'workflow_dispatch' || inputs.continue_chain)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash

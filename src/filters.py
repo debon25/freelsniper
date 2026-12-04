@@ -15,8 +15,32 @@ from .config import FilterConfig, LlmConfig
 log = logging.getLogger(__name__)
 
 _URL_RE = re.compile(r"(?:https?://\S+|t\.me/\S+)", re.IGNORECASE)
+_HASHTAG_RE = re.compile(r"#[\w-]+", re.UNICODE)
+_BOT_HEADER_RE = re.compile(
+    r"(?:^|\n)\s*(?:новый\s+заказ|новый\s+проект|новая\s+задача|источник|биржа|категория|раздел|ссылка|перейти\s+к\s+заказу|подробнее\s+по\s+ссылке)\s*[:—–-]?[^\n]*",
+    re.IGNORECASE | re.UNICODE,
+)
 _NON_WORD_RE = re.compile(r"[^\w\s]+", re.UNICODE)
 _WHITESPACE_RE = re.compile(r"\s+")
+
+_CANONICAL_URL_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"(?:^|//)(?:www\.)?fl\.ru/projects/(\d+)", re.IGNORECASE), "fl.ru/projects/{}"),
+    (
+        re.compile(r"(?:^|//)(?:www\.)?freelance\.ru/(?:task/view|projects)/(\d+)", re.IGNORECASE),
+        "freelance.ru/task/{}",
+    ),
+    (re.compile(r"(?:^|//)(?:www\.)?kwork\.ru/projects/(\d+)", re.IGNORECASE), "kwork.ru/projects/{}"),
+    (
+        re.compile(r"(?:^|//)(?:www\.)?workspace\.ru/tenders/[^/?#]*-(\d+)(?:/|[?#]|$)", re.IGNORECASE),
+        "workspace.ru/tenders/{}",
+    ),
+    (
+        re.compile(r"(?:^|//)(?:www\.)?freelancehunt\.com/project/[^/?#]+/(\d+)\.html", re.IGNORECASE),
+        "freelancehunt.com/project/{}",
+    ),
+    (re.compile(r"(?:^|//)(?:www\.)?kadrof\.ru/work/(\d+)", re.IGNORECASE), "kadrof.ru/work/{}"),
+    (re.compile(r"(?:^|//)s\.onliner\.by/tasks/(\d+)", re.IGNORECASE), "s.onliner.by/tasks/{}"),
+]
 
 _CONTACT_USERNAME_RE = re.compile(r"(?<![A-Za-z0-9_])@([A-Za-z][A-Za-z0-9_]{3,31})\b")
 
@@ -82,9 +106,11 @@ FilterResult = Level2Result
 
 
 def normalize_for_dedup(text: str) -> str:
-    """Normalize text for duplicate detection (lowercase, no URLs/emojis/punctuation)."""
-    cleaned = text.lower()
+    """Normalize text for duplicate detection (lowercase, no URLs/hashtags/bot headers/emojis/punct)."""
+    cleaned = _BOT_HEADER_RE.sub(" ", text)
+    cleaned = cleaned.lower()
     cleaned = _URL_RE.sub(" ", cleaned)
+    cleaned = _HASHTAG_RE.sub(" ", cleaned)
     cleaned = _NON_WORD_RE.sub(" ", cleaned)
     cleaned = cleaned.replace("_", " ")
     cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip()
@@ -95,6 +121,30 @@ def compute_text_hash(text: str) -> str:
     """Compute SHA-256 hex digest of normalized order text."""
     normalized = normalize_for_dedup(text)
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def extract_canonical_order_key(url: str | None, text: str | None = None) -> str | None:
+    """Extract canonical external order key (e.g. 'fl.ru/projects/12345') from URL or text."""
+    candidates: list[str] = []
+    if url:
+        candidates.append(url)
+    if text:
+        candidates.extend(_URL_RE.findall(text))
+
+    for candidate in candidates:
+        for pattern, template in _CANONICAL_URL_PATTERNS:
+            match = pattern.search(candidate)
+            if match:
+                return template.format(match.group(1))
+    return None
+
+
+def compute_canonical_hash(url: str | None, text: str | None = None) -> str | None:
+    """Compute SHA-256 hash of canonical external order key for cross-post dedup."""
+    key = extract_canonical_order_key(url, text=text)
+    if not key:
+        return None
+    return hashlib.sha256(f"canonical:{key}".encode("utf-8")).hexdigest()
 
 
 def extract_contact_username(text: str, exclude_username: str | None = None) -> str | None:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta, timezone
 import html
 import logging
 from typing import Any
@@ -15,12 +16,65 @@ log = logging.getLogger(__name__)
 
 
 TELEGRAM_MAX_HTML_LENGTH = 4096
+DEFAULT_BODY_MAX_LENGTH = 1200
+STALE_ORDER_SECONDS = 2 * 3600
 
 _FIT_EMOJI: dict[str, str] = {
     "green": "🟢",
     "yellow": "🟡",
     "red": "🔴",
 }
+
+
+def format_freshness(
+    published_at: datetime | None,
+    now_utc: datetime | None = None,
+) -> tuple[str | None, bool]:
+    """Return (freshness_badge, is_stale). Orders older than 2h get ⏳ and is_stale=True."""
+    if published_at is None:
+        return None, False
+    now = now_utc or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    pub = published_at if published_at.tzinfo is not None else published_at.replace(tzinfo=timezone.utc)
+    age_sec = max(0, int((now - pub).total_seconds()))
+
+    if age_sec < 60:
+        return "⏱ <1 мин", False
+    if age_sec < 3600:
+        return f"⏱ {age_sec // 60} мин", False
+    if age_sec <= STALE_ORDER_SECONDS:
+        return f"⏱ {age_sec // 3600} ч", False
+    if age_sec < 86400:
+        return f"⏳ {age_sec // 3600} ч", True
+    return f"⏳ {age_sec // 86400} дн", True
+
+
+def should_disable_notification(
+    fit_level: str | None = None,
+    used_llm: bool = True,
+    llm_enabled: bool = False,
+    published_at: datetime | None = None,
+    now_utc: datetime | None = None,
+    tz_offset_hours: int = 3,
+    night_start_hour: int = 2,
+    night_end_hour: int = 9,
+) -> bool:
+    """Return True if Telegram notification should be delivered silently."""
+    if (fit_level or "").strip().lower() == "red":
+        return True
+    if llm_enabled and not used_llm:
+        return True
+    now = now_utc or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    local_hour = (now.astimezone(timezone.utc) + timedelta(hours=tz_offset_hours)).hour
+    if night_start_hour <= local_hour < night_end_hour:
+        return True
+    _, is_stale = format_freshness(published_at, now_utc=now)
+    if is_stale:
+        return True
+    return False
 
 
 def truncate_text(text: str, max_length: int) -> str:
@@ -60,37 +114,56 @@ def format_order_html(
     item: OrderItem,
     summary: str | None = None,
     budget: str | None = None,
-    max_text_length: int = 700,
+    max_text_length: int = DEFAULT_BODY_MAX_LENGTH,
     fit_level: str | None = None,
     fit_reason: str | None = None,
     reply_draft: str | None = None,
+    ai_fallback: bool = False,
+    now_utc: datetime | None = None,
 ) -> str:
-    """Render a compact Telegram HTML card with strict escaping and 4096-char guarantee."""
+    """Render a scannable 2-second Telegram HTML card with <blockquote expandable> and <=4096 cap."""
     header_lines: list[str] = []
+
+    # Line 1: Verdict / AI-fallback + Budget
     emoji = _FIT_EMOJI.get((fit_level or "").strip().lower())
+    budget_clean = budget.strip() if budget and budget.strip() else None
+    line1_parts: list[str] = []
     if emoji:
         if fit_reason and fit_reason.strip():
-            header_lines.append(f"{emoji} {html.escape(fit_reason.strip(), quote=False)}")
+            line1_parts.append(f"{emoji} {html.escape(fit_reason.strip(), quote=False)}")
         else:
-            header_lines.append(emoji)
+            line1_parts.append(emoji)
+    elif ai_fallback:
+        line1_parts.append("⚪ Без AI-разбора")
 
-    header_lines.append(f"<b>📌 {html.escape(item.source_title, quote=False)}</b>")
-    if budget and budget.strip():
-        header_lines.append(f"<b>Бюджет:</b> {html.escape(budget.strip(), quote=False)}")
+    if budget_clean:
+        line1_parts.append(f"💰 {html.escape(budget_clean, quote=False)}")
+    if line1_parts:
+        header_lines.append(" · ".join(line1_parts))
+
+    # Line 2: Source + Freshness
+    source_line = f"<b>📌 {html.escape(item.source_title, quote=False)}</b>"
+    freshness, _ = format_freshness(item.published_at, now_utc=now_utc)
+    if freshness:
+        source_line += f" · {freshness}"
+    header_lines.append(source_line)
+
+    # Line 3: AI Breakdown
     if summary and summary.strip():
         header_lines.append(f"<b>🤖 Разбор:</b> {html.escape(summary.strip(), quote=False)}")
-    if item.url and item.url.startswith(("http://", "https://")):
-        escaped_url = html.escape(item.url, quote=True)
-        header_lines.append(f'<b>🔗 Ссылка:</b> <a href="{escaped_url}">{escaped_url}</a>')
+
     header = "\n".join(header_lines)
 
-    # Calculate remaining HTML budget for order body (preserving header & AI breakdown)
-    remaining_for_body = TELEGRAM_MAX_HTML_LENGTH - len(header) - 2
-    escaped_body = _truncate_for_html_budget(item.text, max_text_length, remaining_for_body)
+    # Expandable native blockquote for original order text (capped to <= 4096 HTML chars)
+    bq_open = "<blockquote expandable>"
+    bq_close = "</blockquote>"
+    remaining_for_body = TELEGRAM_MAX_HTML_LENGTH - len(header) - 2 - len(bq_open) - len(bq_close)
+    body_cap = min(max_text_length, DEFAULT_BODY_MAX_LENGTH)
+    escaped_body = _truncate_for_html_budget(item.text, body_cap, remaining_for_body)
 
     parts = [header]
     if escaped_body:
-        parts.append(escaped_body)
+        parts.append(f"{bq_open}{escaped_body}{bq_close}")
     return "\n\n".join(parts)
 
 
@@ -184,6 +257,7 @@ class TelegramNotifier:
         self,
         html_text: str,
         reply_markup: dict[str, Any] | None = None,
+        disable_notification: bool = False,
     ) -> bool:
         if not self.bot_token or not self.target_chat_id:
             log.error("BOT_TOKEN or TARGET_CHAT_ID is not set; cannot send Telegram message.")
@@ -196,6 +270,8 @@ class TelegramNotifier:
             "parse_mode": "HTML",
             "disable_web_page_preview": True,
         }
+        if disable_notification:
+            payload["disable_notification"] = True
         if reply_markup:
             payload["reply_markup"] = reply_markup
 
@@ -238,8 +314,20 @@ class TelegramNotifier:
         fit_level: str | None = None,
         fit_reason: str | None = None,
         reply_draft: str | None = None,
+        used_llm: bool = True,
+        llm_enabled: bool = False,
+        tz_offset_hours: int = 3,
     ) -> bool:
         """Send an order card to Telegram (or print to console in dry-run mode)."""
+        ai_fallback = bool(llm_enabled and not used_llm)
+        silent = should_disable_notification(
+            fit_level=fit_level,
+            used_llm=used_llm,
+            llm_enabled=llm_enabled,
+            published_at=item.published_at,
+            tz_offset_hours=tz_offset_hours,
+        )
+
         if self.dry_run:
             print(
                 format_order_console(
@@ -262,9 +350,14 @@ class TelegramNotifier:
             fit_level=fit_level,
             fit_reason=fit_reason,
             reply_draft=reply_draft,
+            ai_fallback=ai_fallback,
         )
         reply_markup = build_reply_markup(item, reply_draft=reply_draft)
-        return await self._send_html(html_text, reply_markup=reply_markup)
+        return await self._send_html(
+            html_text,
+            reply_markup=reply_markup,
+            disable_notification=silent,
+        )
 
     async def send_critical_alert(
         self,

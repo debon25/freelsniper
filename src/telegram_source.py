@@ -71,9 +71,16 @@ _URL_IN_TEXT_RE = re.compile(r"https?://[^\s<>\"'\)\]]+")
 def _is_self_bot_url(url: str, bot_username: str | None) -> bool:
     if not bot_username:
         return False
-    lower = url.lower()
     bot_low = bot_username.lower().lstrip("@")
-    return f"t.me/{bot_low}" in lower or f"telegram.me/{bot_low}" in lower
+    if not bot_low:
+        return False
+    return bool(
+        re.search(
+            rf"(?:^|//)(?:www\.)?(?:t\.me|telegram\.me)/{re.escape(bot_low)}(?:$|[/?#])",
+            url,
+            re.IGNORECASE,
+        )
+    )
 
 
 def _extract_bot_order_url(msg: Any, text: str, bot_username: str | None) -> str | None:
@@ -149,8 +156,14 @@ async def _fetch_single_chat(
     chat_cfg: TelegramChatConfig,
     tg_cfg: TelegramConfig,
     state: StateStore,
+    entity_cache: dict[str, Any] | None = None,
 ) -> list[OrderItem]:
-    entity = await client.get_entity(_parse_target(chat_cfg.target))
+    cache_key = chat_cfg.target.strip().lower()
+    entity = entity_cache.get(cache_key) if entity_cache is not None else None
+    if entity is None:
+        entity = await client.get_entity(_parse_target(chat_cfg.target))
+        if entity_cache is not None:
+            entity_cache[cache_key] = entity
     chat_username = getattr(entity, "username", None)
     last_id = state.get_telegram_last_id(chat_cfg.target)
 
@@ -210,51 +223,101 @@ async def _fetch_single_chat(
     return items
 
 
-async def fetch_telegram_items(
-    tg_cfg: TelegramConfig,
-    env: EnvSettings,
-    state: StateStore,
-) -> list[OrderItem]:
-    """Collect new messages from enabled Telegram chats passively."""
-    enabled_chats = [c for c in tg_cfg.chats if c.enabled]
-    if not enabled_chats:
-        log.info("No enabled Telegram chats in config; skipping Telegram.")
-        return []
+_TRANSIENT_NET_ERRORS = (ConnectionError, TimeoutError, OSError)
 
-    if not env.has_telegram_credentials:
-        log.warning(
-            "Telegram credentials (TG_API_ID, TG_API_HASH, TG_STRING_SESSION) are not set; "
-            "skipping Telegram source."
-        )
-        return []
 
-    assert env.tg_api_id is not None
-    assert env.tg_api_hash is not None
-    assert env.tg_string_session is not None
+class TelegramCollector:
+    """Persistent Telethon collector that reuses connection and entity cache across shift cycles."""
 
-    try:
-        session = StringSession(env.tg_string_session)
-    except Exception as exc:
-        raise CriticalTelegramError(f"Invalid TG_STRING_SESSION format: {exc}") from exc
+    def __init__(self, tg_cfg: TelegramConfig, env: EnvSettings) -> None:
+        self.tg_cfg = tg_cfg
+        self.env = env
+        self._client: TelegramClient | None = None
+        self._authorized: bool = False
+        self._entity_cache: dict[str, Any] = {}
 
-    client = TelegramClient(session, env.tg_api_id, env.tg_api_hash)
-    all_items: list[OrderItem] = []
-    try:
-        await client.connect()
-        if not await client.is_user_authorized():
-            raise CriticalTelegramError(
-                "Telegram сессия не авторизована (отозвана или устарела). "
-                "Перевыпустите TG_STRING_SESSION через generate_session.py."
+    async def _reset_client(self) -> None:
+        client = self._client
+        self._client = None
+        self._authorized = False
+        if client is not None:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+
+    async def _ensure_connected(self) -> TelegramClient:
+        if self._client is not None and self._client.is_connected() and self._authorized:
+            return self._client
+
+        assert self.env.tg_api_id is not None
+        assert self.env.tg_api_hash is not None
+        assert self.env.tg_string_session is not None
+
+        if self._client is None:
+            try:
+                session = StringSession(self.env.tg_string_session)
+            except Exception as exc:
+                raise CriticalTelegramError(f"Invalid TG_STRING_SESSION format: {exc}") from exc
+            self._client = TelegramClient(session, self.env.tg_api_id, self.env.tg_api_hash)
+
+        if not self._client.is_connected():
+            await self._client.connect()
+
+        if not self._authorized:
+            if not await self._client.is_user_authorized():
+                raise CriticalTelegramError(
+                    "Telegram сессия не авторизована (отозвана или устарела). "
+                    "Перевыпустите TG_STRING_SESSION через generate_session.py."
+                )
+            self._authorized = True
+
+        return self._client
+
+    async def fetch_items(self, state: StateStore) -> list[OrderItem]:
+        """Collect new messages from enabled Telegram chats passively."""
+        enabled_chats = [c for c in self.tg_cfg.chats if c.enabled]
+        if not enabled_chats:
+            log.info("No enabled Telegram chats in config; skipping Telegram.")
+            return []
+
+        if not self.env.has_telegram_credentials:
+            log.warning(
+                "Telegram credentials (TG_API_ID, TG_API_HASH, TG_STRING_SESSION) are not set; "
+                "skipping Telegram source."
             )
+            return []
 
-        lo, hi = tg_cfg.pause_between_chats_sec
+        try:
+            client = await self._ensure_connected()
+        except _CRITICAL_AUTH_ERRORS as exc:
+            await self._reset_client()
+            raise CriticalTelegramError(
+                f"Критическая ошибка Telegram ({type(exc).__name__}): {exc}"
+            ) from exc
+        except _TRANSIENT_NET_ERRORS as exc:
+            log.warning(
+                "Transient Telegram connection error (%s); will reconnect next cycle.",
+                type(exc).__name__,
+            )
+            await self._reset_client()
+            return []
+
+        all_items: list[OrderItem] = []
+        lo, hi = self.tg_cfg.pause_between_chats_sec
         for idx, chat_cfg in enumerate(enabled_chats):
             if idx > 0 and hi > 0:
                 await asyncio.sleep(random.uniform(lo, hi))
 
             for attempt in range(2):
                 try:
-                    chat_items = await _fetch_single_chat(client, chat_cfg, tg_cfg, state)
+                    chat_items = await _fetch_single_chat(
+                        client,
+                        chat_cfg,
+                        self.tg_cfg,
+                        state,
+                        entity_cache=self._entity_cache,
+                    )
                     log.info(
                         "Telegram chat '%s' (%s): %d new message(s).",
                         chat_cfg.title,
@@ -264,9 +327,18 @@ async def fetch_telegram_items(
                     all_items.extend(chat_items)
                     break
                 except _CRITICAL_AUTH_ERRORS as exc:
+                    await self._reset_client()
                     raise CriticalTelegramError(
                         f"Критическая ошибка Telegram ({type(exc).__name__}): {exc}"
                     ) from exc
+                except _TRANSIENT_NET_ERRORS as exc:
+                    log.warning(
+                        "Transient Telegram network error on '%s' (%s); resetting client.",
+                        chat_cfg.target,
+                        type(exc).__name__,
+                    )
+                    await self._reset_client()
+                    return all_items
                 except FloodWaitError as exc:
                     wait_sec = int(getattr(exc, "seconds", 0))
                     if attempt == 0 and wait_sec <= 60:
@@ -299,14 +371,21 @@ async def fetch_telegram_items(
                         exc,
                     )
                     break
-    except _CRITICAL_AUTH_ERRORS as exc:
-        raise CriticalTelegramError(
-            f"Критическая ошибка Telegram ({type(exc).__name__}): {exc}"
-        ) from exc
-    finally:
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
 
-    return all_items
+        return all_items
+
+    async def close(self) -> None:
+        await self._reset_client()
+
+
+async def fetch_telegram_items(
+    tg_cfg: TelegramConfig,
+    env: EnvSettings,
+    state: StateStore,
+) -> list[OrderItem]:
+    """One-shot wrapper around TelegramCollector for standalone callers."""
+    collector = TelegramCollector(tg_cfg, env)
+    try:
+        return await collector.fetch_items(state)
+    finally:
+        await collector.close()
