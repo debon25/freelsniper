@@ -65,6 +65,46 @@
         "target": "@distantsiya",
         "title": "Дистанция",
         "enabled": true
+      },
+      {
+        "target": "@zakazy_it",
+        "title": "Заказы для IT и дизайна — LeadRadar",
+        "enabled": true
+      },
+      {
+        "target": "@itfreelancers",
+        "title": "IT freelance and remote",
+        "enabled": true
+      },
+      {
+        "target": "@pythonrabota",
+        "title": "Python работа",
+        "enabled": true
+      },
+      {
+        "target": "@theyseeku",
+        "title": "Finder.work: работа и вакансии",
+        "enabled": true
+      },
+      {
+        "target": "@normrabota",
+        "title": "Норм работа",
+        "enabled": true
+      },
+      {
+        "target": "@workayte",
+        "title": "Работа в ИТ",
+        "enabled": true
+      },
+      {
+        "target": "@vakansii_it",
+        "title": "Вакансии айти IT",
+        "enabled": true
+      },
+      {
+        "target": "@jc_it",
+        "title": "Jobs Code: IT вакансии",
+        "enabled": true
       }
     ],
     "pause_between_chats_sec": [2.0, 4.0],
