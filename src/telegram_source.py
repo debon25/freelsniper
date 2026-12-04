@@ -68,21 +68,47 @@ def _parse_target(target: str) -> str | int:
 _URL_IN_TEXT_RE = re.compile(r"https?://[^\s<>\"'\)\]]+")
 
 
+def _is_self_bot_url(url: str, bot_username: str | None) -> bool:
+    if not bot_username:
+        return False
+    lower = url.lower()
+    bot_low = bot_username.lower().lstrip("@")
+    return f"t.me/{bot_low}" in lower or f"telegram.me/{bot_low}" in lower
+
+
 def _extract_bot_order_url(msg: Any, text: str, bot_username: str | None) -> str | None:
-    """Extract the first http(s) URL from a bot message's inline buttons or text."""
+    """Extract the real external/order URL from a bot message (buttons, text entities, or raw text)."""
+    # 1. Inline URL buttons (skip links pointing back to the aggregator bot itself)
     reply_markup = getattr(msg, "reply_markup", None)
     rows = getattr(reply_markup, "rows", None) if reply_markup is not None else None
     if rows:
         for row in rows:
             for btn in getattr(row, "buttons", None) or []:
                 btn_url = getattr(btn, "url", None)
-                if isinstance(btn_url, str) and btn_url.startswith(("http://", "https://")):
+                if (
+                    isinstance(btn_url, str)
+                    and btn_url.startswith(("http://", "https://"))
+                    and not _is_self_bot_url(btn_url, bot_username)
+                ):
                     return btn_url
-    match = _URL_IN_TEXT_RE.search(text)
-    if match:
-        return match.group(0).rstrip(".,;:")
-    if bot_username:
-        return f"https://t.me/{bot_username}"
+
+    # 2. Hidden hyperlinks in message entities (MessageEntityTextUrl)
+    entities = getattr(msg, "entities", None) or []
+    for ent in entities:
+        ent_url = getattr(ent, "url", None)
+        if (
+            isinstance(ent_url, str)
+            and ent_url.startswith(("http://", "https://"))
+            and not _is_self_bot_url(ent_url, bot_username)
+        ):
+            return ent_url
+
+    # 3. Plain URLs in message text
+    for match in _URL_IN_TEXT_RE.finditer(text):
+        candidate = match.group(0).rstrip(".,;:")
+        if not _is_self_bot_url(candidate, bot_username):
+            return candidate
+
     return None
 
 

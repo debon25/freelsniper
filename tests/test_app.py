@@ -479,3 +479,32 @@ def test_compute_sleep_seconds_day_and_night() -> None:
     assert compute_sleep_seconds(datetime(2026, 12, 5, 5, 40, tzinfo=timezone.utc)) == 1200
     # 09:00 UTC+3 (06:00 UTC) -> day interval 180s
     assert compute_sleep_seconds(datetime(2026, 12, 5, 6, 0, tzinfo=timezone.utc)) == 180
+
+
+def test_extract_bot_order_url_from_entities_and_skip_self_bot() -> None:
+    from types import SimpleNamespace
+    from src.telegram_source import _extract_bot_order_url
+
+    msg_with_entity = SimpleNamespace(
+        reply_markup=SimpleNamespace(
+            rows=[
+                SimpleNamespace(
+                    buttons=[SimpleNamespace(url="https://t.me/FL_StarBot?start=ref")]
+                )
+            ]
+        ),
+        entities=[
+            SimpleNamespace(url="https://t.me/FL_StarBot"),
+            SimpleNamespace(url="https://kwork.ru/projects/123456/view"),
+        ],
+    )
+    assert (
+        _extract_bot_order_url(msg_with_entity, "Новый заказ! Открыть проект", "FL_StarBot")
+        == "https://kwork.ru/projects/123456/view"
+    )
+
+    msg_only_self = SimpleNamespace(
+        reply_markup=None,
+        entities=[SimpleNamespace(url="https://t.me/FL_StarBot")],
+    )
+    assert _extract_bot_order_url(msg_only_self, "Текст без внешней ссылки", "FL_StarBot") is None

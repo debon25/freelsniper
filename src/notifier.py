@@ -79,6 +79,9 @@ def format_order_html(
         header_lines.append(f"<b>Бюджет:</b> {html.escape(budget.strip(), quote=False)}")
     if summary and summary.strip():
         header_lines.append(f"<b>🤖 Разбор:</b> {html.escape(summary.strip(), quote=False)}")
+    if item.url and item.url.startswith(("http://", "https://")):
+        escaped_url = html.escape(item.url, quote=True)
+        header_lines.append(f'<b>🔗 Ссылка:</b> <a href="{escaped_url}">{escaped_url}</a>')
     header = "\n".join(header_lines)
 
     # Calculate remaining HTML budget for order body (preserving header & AI breakdown)
