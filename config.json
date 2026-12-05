@@ -650,7 +650,19 @@
       "хорошоп",
       "liqpay",
       "wayforpay",
-      "украин"
+      "украин",
+      "upwork",
+      "fiverr",
+      "freelancer.com",
+      "peopleperhour",
+      "toptal",
+      "guru.com",
+      "paypal only",
+      "venmo only",
+      "zelle only",
+      "cashapp only",
+      "wise only",
+      "payoneer only"
     ],
     "exclude_regex": [
       "[їєґЇЄҐ]",
