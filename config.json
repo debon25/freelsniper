@@ -240,9 +240,207 @@
         "target": "@ai_jobs_board",
         "title": "Remote AI Jobs & ML",
         "enabled": true
+      },
+      {
+        "target": "@kwork_birzha",
+        "title": "Kwork — Свежие заказы",
+        "enabled": true
+      },
+      {
+        "target": "@needdev",
+        "title": "NeedDev — Проектные IT-заказы",
+        "enabled": true
+      },
+      {
+        "target": "@allgigs",
+        "title": "AllGigs — Зарубежный фриланс",
+        "enabled": true
+      },
+      {
+        "target": "@GetTechFamily",
+        "title": "GetTechFamily — Техспецы онлайн-школ",
+        "enabled": true
+      },
+      {
+        "target": "@remote_python_jobs",
+        "title": "Remote Python Jobs (EN)",
+        "enabled": true
+      },
+      {
+        "target": "@laborx",
+        "title": "LaborX — Web3/USDT Фриланс",
+        "enabled": true
+      },
+      {
+        "target": "@django_jobs_board",
+        "title": "Django / Python Jobs Board",
+        "enabled": true
+      },
+      {
+        "target": "@python_vakansii_jobs",
+        "title": "Python / FastAPI Вакансии и проекты",
+        "enabled": true
+      },
+      {
+        "target": "@backend_frontend_jobs",
+        "title": "Backend/Frontend & AI Проекты",
+        "enabled": true
+      },
+      {
+        "target": "@marketplaces_chat",
+        "title": "Чат селлеров РФ (WB/Ozon)",
+        "enabled": true
+      },
+      {
+        "target": "@it_outsource",
+        "title": "IT Outsource — Проектные заказы",
+        "enabled": true
+      },
+      {
+        "target": "@frilanc",
+        "title": "Фриланс чат (42k)",
+        "enabled": true
+      },
+      {
+        "target": "@freelance_chat_ru",
+        "title": "Freelance Chat RU (33k)",
+        "enabled": true
+      },
+      {
+        "target": "@wbofficialchat",
+        "title": "Чат продавцов Wildberries",
+        "enabled": true
+      },
+      {
+        "target": "@marketplace_pro",
+        "title": "PRO Маркетплейсы (WB/Ozon)",
+        "enabled": true
+      },
+      {
+        "target": "@ozon_pro",
+        "title": "PRO Ozon — Чат селлеров",
+        "enabled": true
+      },
+      {
+        "target": "@avito_topchat",
+        "title": "Авито и авитологи — Чат",
+        "enabled": true
+      },
+      {
+        "target": "@zerocoders",
+        "title": "Я — зерокодер (боты и AI)",
+        "enabled": true
+      },
+      {
+        "target": "@TGAdminsChat",
+        "title": "Админы Telegram-каналов",
+        "enabled": true
+      },
+      {
+        "target": "@infobizz1",
+        "title": "Инфобизнес и онлайн-школы",
+        "enabled": true
+      },
+      {
+        "target": "@wildberries_pro",
+        "title": "PRO Wildberries — Чат",
+        "enabled": true
+      },
+      {
+        "target": "@python_django_work",
+        "title": "Python / Django — Работа и проекты",
+        "enabled": true
+      },
+      {
+        "target": "@bit24dev",
+        "title": "Битрикс24 для разработчиков",
+        "enabled": true
+      },
+      {
+        "target": "@bitrix_work",
+        "title": "Битрикс / Б24 — Заказы",
+        "enabled": true
+      },
+      {
+        "target": "@seochat",
+        "title": "SEO-чат (парсеры и автоматизация)",
+        "enabled": true
+      },
+      {
+        "target": "@nocodejob",
+        "title": "Zerocoder / Нейросети / AI",
+        "enabled": true
+      },
+      {
+        "target": "@integromat_russia",
+        "title": "Make (Integromat) RU",
+        "enabled": true
+      },
+      {
+        "target": "@Business_talk_belarus",
+        "title": "Предприниматели Беларуси",
+        "enabled": true
+      },
+      {
+        "target": "@tonjobs",
+        "title": "TON & Mini Apps Jobs (USDT/TON)",
+        "enabled": true
+      },
+      {
+        "target": "@KworkPulseBot",
+        "title": "Бот: KworkPulse (kwork.ru)",
+        "enabled": true
+      },
+      {
+        "target": "@freelansim_ru_bot",
+        "title": "Бот: Хабр Фриланс",
+        "enabled": true
+      },
+      {
+        "target": "@Flassistbot",
+        "title": "Бот: FL assistant",
+        "enabled": true
+      },
+      {
+        "target": "@FreelancerProfBot",
+        "title": "Бот: FREELANCE PRO",
+        "enabled": true
+      },
+      {
+        "target": "@freelance_search_ai_bot",
+        "title": "Бот: Freelance Search AI",
+        "enabled": true
+      },
+      {
+        "target": "@Benchkiller_bot",
+        "title": "Бот: Benchkiller (IT-проекты)",
+        "enabled": true
+      },
+      {
+        "target": "@Search_leads_bot",
+        "title": "Бот: Search Leads (TG-чаты)",
+        "enabled": true
+      },
+      {
+        "target": "@workton_freelance_bot",
+        "title": "Бот: Workton (USDT/TON)",
+        "enabled": true
+      },
+      {
+        "target": "@laborx_ai_jobs_bot",
+        "title": "Бот: LaborX AI Jobs (USDT)",
+        "enabled": true
+      },
+      {
+        "target": "@flaks_bot",
+        "title": "Бот: Flaks.pro",
+        "enabled": true
       }
     ],
-    "pause_between_chats_sec": [2.0, 4.0],
+    "pause_between_chats_sec": [
+      1.2,
+      2.2
+    ],
     "initial_fetch_limit": 15,
     "initial_max_age_hours": 24,
     "max_messages_per_chat": 100

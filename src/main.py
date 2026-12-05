@@ -105,7 +105,11 @@ async def _run_one_cycle(
     freelance_ru_items = await fetch_freelance_ru_items(state, client=http_client)
     collected.extend(freelance_ru_items)
 
-    web_board_items = await fetch_web_boards_items(state, client=http_client)
+    web_board_items = await fetch_web_boards_items(
+        state,
+        client=http_client,
+        github_token=env.github_token,
+    )
     collected.extend(web_board_items)
 
     reddit_items = await fetch_reddit_items(state, client=http_client)

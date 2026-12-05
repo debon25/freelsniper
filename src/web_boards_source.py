@@ -16,7 +16,17 @@ log = logging.getLogger(__name__)
 WORKSPACE_BOARDS: tuple[tuple[str, str], ...] = (
     ("Workspace.ru — CRM", "https://workspace.ru/tenders/crm/"),
     ("Workspace.ru — Разработка", "https://workspace.ru/tenders/web-development/"),
+    ("Workspace.ru — Приложения и ПО", "https://workspace.ru/tenders/apps-development/"),
 )
+PCHEL_BOARDS: tuple[tuple[str, str], ...] = (
+    ("Pchel.net — Программирование", "https://pchel.net/jobs/programming/"),
+    ("Pchel.net — Веб-программирование", "https://pchel.net/jobs/web-programming/"),
+    ("Pchel.net — CRM/ERP", "https://pchel.net/jobs/crm-erp-development/"),
+)
+FREELANCER_API_URL = "https://www.freelancer.com/api/projects/0.1/projects/active/"
+FREELANCER_QUERIES: tuple[str, ...] = ("python", "telegram", "scraping", "automation")
+GITHUB_SEARCH_URL = "https://api.github.com/search/issues"
+HN_ALGOLIA_URL = "https://hn.algolia.com/api/v1/search_by_date"
 KADROF_URL = "https://www.kadrof.ru/work"
 ONLINER_URL = "https://s.onliner.by/tasks"
 
@@ -297,11 +307,261 @@ def parse_onliner_html(
     return items
 
 
+_PCHEL_TITLE_RE = re.compile(
+    r'<div class="project-title"[^>]*>.*?<a[^>]+href="(/jobs/[^"]+?-(\d+)/)"[^>]*>(.*?)</a>',
+    flags=re.DOTALL,
+)
+_PCHEL_PRICE_RE = re.compile(r'<div class="price"[^>]*>(.*?)</div>', flags=re.DOTALL)
+_PCHEL_TEXT_RE = re.compile(r'<div class="project-text"[^>]*>(.*?)</div>', flags=re.DOTALL)
+
+
+def parse_pchel_html(
+    raw_html: str,
+    board_url: str,
+    board_title: str = "Pchel.net",
+    state: StateStore | None = None,
+) -> list[OrderItem]:
+    """Parse open projects from Pchel.net category HTML."""
+    chunks = raw_html.split('<div class="project-block-cont">')
+    if len(chunks) <= 1:
+        return []
+
+    is_cold_start = state is not None and not any(
+        k.startswith(f"{board_url}|") for k in state.rss_seen
+    )
+    items: list[OrderItem] = []
+    for idx, card in enumerate(chunks[1:]):
+        title_m = _PCHEL_TITLE_RE.search(card)
+        if not title_m:
+            continue
+        rel_url, task_id, raw_title = title_m.groups()
+        if state is not None and state.is_rss_seen(board_url, task_id):
+            continue
+        if is_cold_start and idx >= 8:
+            assert state is not None
+            state.mark_rss_seen(board_url, task_id)
+            continue
+
+        title = html_to_text(raw_title)
+        text_m = _PCHEL_TEXT_RE.search(card)
+        desc = html_to_text(text_m.group(1)) if text_m else ""
+        price_m = _PCHEL_PRICE_RE.search(card)
+        budget = html_to_text(price_m.group(1)) if price_m else ""
+
+        parts = [p for p in (title, desc) if p]
+        if budget and "договор" not in budget.lower():
+            parts.append(f"Бюджет: {budget}")
+        full_text = "\n\n".join(parts).strip()
+        if not full_text:
+            continue
+
+        items.append(
+            OrderItem(
+                source_type="rss",
+                source_title=board_title,
+                item_id=f"{board_url}|{task_id}",
+                text=full_text,
+                url=f"https://pchel.net{rel_url}",
+                title=title or None,
+            )
+        )
+    return items
+
+
+async def _fetch_freelancer_com(
+    http: httpx.AsyncClient,
+    state: StateStore,
+) -> list[OrderItem]:
+    feed_key = "freelancer.com"
+    items: list[OrderItem] = []
+    seen_local: set[str] = set()
+    for query in FREELANCER_QUERIES:
+        try:
+            resp = await http.get(
+                FREELANCER_API_URL,
+                params={"query": query, "limit": 10, "full_description": "true"},
+            )
+            if resp.status_code != 200:
+                log.warning("Freelancer.com (%s) returned HTTP %d; skipping.", query, resp.status_code)
+                continue
+            projects = (resp.json().get("result") or {}).get("projects") or []
+            for proj in projects:
+                proj_id = str(proj.get("id") or "").strip()
+                if not proj_id or proj_id in seen_local:
+                    continue
+                if state.is_rss_seen(feed_key, proj_id):
+                    continue
+                seen_local.add(proj_id)
+
+                title = str(proj.get("title") or "").strip()
+                desc = str(proj.get("description") or proj.get("preview_description") or "").strip()
+                if not title and not desc:
+                    continue
+
+                budget_obj = proj.get("budget") or {}
+                curr_obj = proj.get("currency") or {}
+                sign = curr_obj.get("sign") or curr_obj.get("code") or "$"
+                b_min, b_max = budget_obj.get("minimum"), budget_obj.get("maximum")
+                budget_line = ""
+                if b_min is not None and b_max is not None:
+                    budget_line = f"Budget: {sign}{int(b_min)}-{int(b_max)}"
+                elif b_max is not None:
+                    budget_line = f"Budget: {sign}{int(b_max)}"
+
+                parts = [p for p in (title, desc, budget_line) if p]
+                seo_url = str(proj.get("seo_url") or "").lstrip("/")
+                url = f"https://www.freelancer.com/projects/{seo_url}" if seo_url else f"https://www.freelancer.com/projects/{proj_id}"
+
+                published_at: datetime | None = None
+                ts = proj.get("time_submitted")
+                if ts is not None:
+                    try:
+                        published_at = datetime.fromtimestamp(float(ts), tz=timezone.utc)
+                    except (TypeError, ValueError, OverflowError):
+                        published_at = None
+
+                items.append(
+                    OrderItem(
+                        source_type="rss",
+                        source_title="Freelancer.com",
+                        item_id=f"{feed_key}|{proj_id}",
+                        text="\n\n".join(parts),
+                        url=url,
+                        published_at=published_at,
+                        title=title or None,
+                    )
+                )
+        except Exception as exc:
+            log.warning("Failed to fetch Freelancer.com (%s): %s", query, exc)
+    if items:
+        log.info("Freelancer.com: %d new item(s).", len(items))
+    return items
+
+
+async def _fetch_github_bounties(
+    http: httpx.AsyncClient,
+    state: StateStore,
+    github_token: str | None = None,
+) -> list[OrderItem]:
+    feed_key = "github:bounties"
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "freelsniper-monitor"}
+    if github_token:
+        headers["Authorization"] = f"Bearer {github_token}"
+
+    queries = (
+        'is:issue is:open "algora.io"',
+        'is:issue is:open label:"💎 Bounty" language:python',
+    )
+    items: list[OrderItem] = []
+    seen_local: set[str] = set()
+    for q in queries:
+        try:
+            resp = await http.get(
+                GITHUB_SEARCH_URL,
+                params={"q": q, "sort": "created", "order": "desc", "per_page": 10},
+                headers=headers,
+            )
+            if resp.status_code != 200:
+                log.warning("GitHub bounties search returned HTTP %d; skipping.", resp.status_code)
+                continue
+            for issue in resp.json().get("items") or []:
+                issue_id = str(issue.get("id") or "").strip()
+                if not issue_id or issue_id in seen_local or state.is_rss_seen(feed_key, issue_id):
+                    continue
+                seen_local.add(issue_id)
+                title = str(issue.get("title") or "").strip()
+                body = str(issue.get("body") or "").strip()[:1000]
+                url = str(issue.get("html_url") or "").strip() or None
+                published_at: datetime | None = None
+                created = issue.get("created_at")
+                if isinstance(created, str) and created:
+                    try:
+                        published_at = datetime.fromisoformat(created.replace("Z", "+00:00")).astimezone(timezone.utc)
+                    except ValueError:
+                        published_at = None
+                full_text = f"[GitHub Bounty] {title}\n\n{body}".strip()
+                items.append(
+                    OrderItem(
+                        source_type="rss",
+                        source_title="GitHub Bounties",
+                        item_id=f"{feed_key}|{issue_id}",
+                        text=full_text,
+                        url=url,
+                        published_at=published_at,
+                        title=title or None,
+                    )
+                )
+        except Exception as exc:
+            log.warning("Failed to fetch GitHub bounties: %s", exc)
+    if items:
+        log.info("GitHub Bounties: %d new item(s).", len(items))
+    return items
+
+
+async def _fetch_hackernews_freelance(
+    http: httpx.AsyncClient,
+    state: StateStore,
+) -> list[OrderItem]:
+    feed_key = "hn:freelancer"
+    items: list[OrderItem] = []
+    try:
+        story_resp = await http.get(
+            HN_ALGOLIA_URL,
+            params={"query": '"Seeking freelancer"', "tags": "story", "hitsPerPage": 1},
+        )
+        if story_resp.status_code != 200:
+            return []
+        hits = story_resp.json().get("hits") or []
+        if not hits:
+            return []
+        story_id = str(hits[0].get("objectID") or "").strip()
+        if not story_id:
+            return []
+
+        comm_resp = await http.get(
+            HN_ALGOLIA_URL,
+            params={"tags": f"comment,story_{story_id}", "query": "python", "hitsPerPage": 15},
+        )
+        if comm_resp.status_code != 200:
+            return []
+        for hit in comm_resp.json().get("hits") or []:
+            cid = str(hit.get("objectID") or "").strip()
+            if not cid or state.is_rss_seen(feed_key, cid):
+                continue
+            text = html_to_text(str(hit.get("comment_text") or ""))
+            if not text or "seeking work" in text.lower()[:120]:
+                state.mark_rss_seen(feed_key, cid)
+                continue
+            published_at: datetime | None = None
+            created = hit.get("created_at")
+            if isinstance(created, str) and created:
+                try:
+                    published_at = datetime.fromisoformat(created.replace("Z", "+00:00")).astimezone(timezone.utc)
+                except ValueError:
+                    published_at = None
+            items.append(
+                OrderItem(
+                    source_type="rss",
+                    source_title="Hacker News Freelance",
+                    item_id=f"{feed_key}|{cid}",
+                    text=text,
+                    url=f"https://news.ycombinator.com/item?id={cid}",
+                    published_at=published_at,
+                )
+            )
+    except Exception as exc:
+        log.warning("Failed to fetch Hacker News freelance: %s", exc)
+    if items:
+        log.info("Hacker News Freelance: %d new item(s).", len(items))
+    return items
+
+
 async def fetch_web_boards_items(
     state: StateStore,
     client: httpx.AsyncClient | None = None,
+    github_token: str | None = None,
 ) -> list[OrderItem]:
-    """Fetch open orders from Workspace.ru, Kadrof.ru, and Onliner Услуги."""
+    """Fetch open orders from Workspace.ru, Kadrof.ru, Onliner, Pchel.net, Freelancer.com, GitHub Bounties, and HN."""
     owns_client = client is None
     http = client or httpx.AsyncClient(
         timeout=httpx.Timeout(20.0),
@@ -329,7 +589,25 @@ async def fetch_web_boards_items(
             except Exception as exc:
                 log.warning("Failed to fetch/parse %s: %s: %s", board_title, type(exc).__name__, exc)
 
-        # 2. Kadrof.ru
+        # 2. Pchel.net
+        for board_title, board_url in PCHEL_BOARDS:
+            try:
+                resp = await http.get(board_url)
+                if resp.status_code != 200:
+                    log.warning("%s returned HTTP %d; skipping.", board_title, resp.status_code)
+                    continue
+                pc_items = parse_pchel_html(
+                    resp.text,
+                    board_url=board_url,
+                    board_title=board_title,
+                    state=state,
+                )
+                log.info("%s: %d new item(s).", board_title, len(pc_items))
+                all_items.extend(pc_items)
+            except Exception as exc:
+                log.warning("Failed to fetch/parse %s: %s: %s", board_title, type(exc).__name__, exc)
+
+        # 3. Kadrof.ru
         try:
             resp = await http.get(KADROF_URL)
             if resp.status_code == 200:
@@ -341,7 +619,7 @@ async def fetch_web_boards_items(
         except Exception as exc:
             log.warning("Failed to fetch/parse Kadrof.ru: %s: %s", type(exc).__name__, exc)
 
-        # 3. Onliner Услуги
+        # 4. Onliner Услуги
         try:
             resp = await http.get(ONLINER_URL)
             if resp.status_code == 200:
@@ -352,6 +630,15 @@ async def fetch_web_boards_items(
                 log.warning("Onliner Услуги returned HTTP %d; skipping.", resp.status_code)
         except Exception as exc:
             log.warning("Failed to fetch/parse Onliner Услуги: %s: %s", type(exc).__name__, exc)
+
+        # 5. Freelancer.com Official JSON API
+        all_items.extend(await _fetch_freelancer_com(http, state))
+
+        # 6. GitHub Open Bounties
+        all_items.extend(await _fetch_github_bounties(http, state, github_token=github_token))
+
+        # 7. Hacker News (Seeking freelancer)
+        all_items.extend(await _fetch_hackernews_freelance(http, state))
     finally:
         if owns_client:
             await http.aclose()

@@ -18,7 +18,13 @@ REDDIT_SUBREDDITS: tuple[str, ...] = (
     "slavelabour",
     "DoneDirtCheap",
     "Jobs4Bitcoins",
+    "Jobs4Crypto",
+    "PythonJobs",
+    "remotepython",
+    "hiring",
 )
+
+_NO_TAG_REQUIRED_SUBS = frozenset({"pythonjobs", "remotepython"})
 
 ARCTIC_SHIFT_URL = "https://arctic-shift.photon-reddit.com/api/posts/search"
 
@@ -49,7 +55,8 @@ def parse_reddit_posts(
             continue
 
         # Strictly keep client hiring/task posts and skip freelancer offers/resumes
-        if _OFFER_TAG_RE.search(title) or not _HIRING_TAG_RE.search(title):
+        needs_tag = subreddit.lower() not in _NO_TAG_REQUIRED_SUBS
+        if _OFFER_TAG_RE.search(title) or (needs_tag and not _HIRING_TAG_RE.search(title)):
             if state is not None:
                 state.mark_rss_seen(feed_key, post_id)
             continue
