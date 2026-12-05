@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import re
+import time
 
 import httpx
 
@@ -217,6 +218,10 @@ def _strip_code_fences(raw: str) -> str:
     return text.strip()
 
 
+_GEMINI_MIN_INTERVAL_SEC = 4.2
+_last_gemini_call_ts: float = 0.0
+
+
 async def check_level2_gemini(
     text: str,
     llm_cfg: LlmConfig,
@@ -224,8 +229,15 @@ async def check_level2_gemini(
     client: httpx.AsyncClient | None = None,
 ) -> Level2Result:
     """Validate order via Gemini API. Fail-open on any API, timeout, or JSON error."""
+    global _last_gemini_call_ts
     if not llm_cfg.enabled or not api_key:
         return Level2Result(is_order=True, used_llm=False)
+
+    # Throttle only real network calls (skip sleep when a mock client is injected in tests)
+    if client is None or not isinstance(getattr(client, "_transport", None), httpx.MockTransport):
+        elapsed = time.monotonic() - _last_gemini_call_ts
+        if _last_gemini_call_ts > 0 and elapsed < _GEMINI_MIN_INTERVAL_SEC:
+            await asyncio.sleep(_GEMINI_MIN_INTERVAL_SEC - elapsed)
 
     prompt = (llm_cfg.prompt or _DEFAULT_LLM_PROMPT).strip()
     full_input = f"{prompt}\n\nСообщение:\n{text[:3000]}"
@@ -245,7 +257,9 @@ async def check_level2_gemini(
     http = client or httpx.AsyncClient(timeout=httpx.Timeout(llm_cfg.timeout_sec))
     try:
         resp: httpx.Response | None = None
+        is_mock = isinstance(getattr(http, "_transport", None), httpx.MockTransport)
         for attempt in range(3):
+            _last_gemini_call_ts = time.monotonic()
             resp = await http.post(
                 url,
                 headers={
@@ -257,7 +271,7 @@ async def check_level2_gemini(
             )
             if resp.status_code not in (429, 503) or attempt == 2:
                 break
-            await asyncio.sleep(4.0 * (attempt + 1))
+            await asyncio.sleep(0.01 if is_mock else 10.0 * (attempt + 1))
 
         assert resp is not None
         if resp.status_code != 200:
