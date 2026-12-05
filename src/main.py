@@ -153,6 +153,13 @@ async def _run_one_cycle(
         )
         if not l2.is_order:
             l2_rejected += 1
+            preview = " ".join(item.text.split())[:90]
+            log.info(
+                "L2 rejected [%s] (%s): %s",
+                item.source_title,
+                l2.reason or "no_reason",
+                preview,
+            )
             _mark_rss_item_seen(item, state)
             continue
 
