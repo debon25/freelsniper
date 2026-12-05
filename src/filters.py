@@ -98,6 +98,7 @@ class Level2Result:
     fit_level: str | None = None
     fit_reason: str | None = None
     reply_draft: str | None = None
+    reason: str | None = None
     used_llm: bool = False
     fallback_reason: str | None = None
 
@@ -312,6 +313,13 @@ async def check_level2_gemini(
             if cleaned_draft and cleaned_draft.lower() not in ("null", "none"):
                 reply_draft = cleaned_draft
 
+        raw_reason = parsed.get("reason")
+        reason: str | None = None
+        if raw_reason is not None:
+            cleaned_r = _WHITESPACE_RE.sub(" ", str(raw_reason)).strip()
+            if cleaned_r and cleaned_r.lower() not in ("null", "none"):
+                reason = cleaned_r
+
         return Level2Result(
             is_order=parsed["is_order"],
             summary=summary,
@@ -319,6 +327,7 @@ async def check_level2_gemini(
             fit_level=fit_level,
             fit_reason=fit_reason,
             reply_draft=reply_draft,
+            reason=reason,
             used_llm=True,
         )
     except Exception as exc:
