@@ -11,7 +11,7 @@ import time
 
 import httpx
 
-from .config import AppConfig, EnvSettings, OrderItem, load_config, load_env
+from .config import AppConfig, EnvSettings, OrderItem, TelegramConfig, load_config, load_env
 from .filters import (
     check_level1,
     check_level2_gemini,
@@ -91,6 +91,16 @@ async def _run_one_cycle(
             tg_items = await tg_collector.fetch_items(state)
             collected.extend(tg_items)
             state.clear_critical_alert("telegram_auth")
+            if tg_collector.unjoined_chats:
+                web_cfg = TelegramConfig(
+                    chats=tg_collector.unjoined_chats,
+                    pause_between_chats_sec=cfg.telegram.pause_between_chats_sec,
+                    initial_fetch_limit=cfg.telegram.initial_fetch_limit,
+                    initial_max_age_hours=cfg.telegram.initial_max_age_hours,
+                    max_messages_per_chat=cfg.telegram.max_messages_per_chat,
+                )
+                tg_web_items = await fetch_telegram_web_items(web_cfg, state, client=http_client)
+                collected.extend(tg_web_items)
         except CriticalTelegramError as exc:
             log.error("Critical Telegram error: %s", exc)
             await notifier.send_critical_alert("telegram_auth", str(exc), state)

@@ -234,17 +234,38 @@ class TelegramCollector:
         self.env = env
         self._client: TelegramClient | None = None
         self._authorized: bool = False
+        self._dialogs_loaded: bool = False
         self._entity_cache: dict[str, Any] = {}
+        self.unjoined_chats: list[TelegramChatConfig] = []
 
     async def _reset_client(self) -> None:
         client = self._client
         self._client = None
         self._authorized = False
+        self._dialogs_loaded = False
         if client is not None:
             try:
                 await client.disconnect()
             except Exception:
                 pass
+
+    async def _warm_dialog_cache(self, client: TelegramClient) -> None:
+        """Load all joined chats/channels/bots in 1 RPC to avoid ResolveUsername FloodWait."""
+        if self._dialogs_loaded:
+            return
+        count = 0
+        async for dialog in client.iter_dialogs():
+            entity = dialog.entity
+            count += 1
+            username = getattr(entity, "username", None)
+            if username:
+                self._entity_cache[f"@{username.lower()}"] = entity
+                self._entity_cache[username.lower()] = entity
+            dialog_id = getattr(dialog, "id", None)
+            if dialog_id is not None:
+                self._entity_cache[str(dialog_id)] = entity
+        self._dialogs_loaded = True
+        log.info("Loaded %d Telegram dialogs into local entity cache (0 ResolveUsername calls).", count)
 
     async def _ensure_connected(self) -> TelegramClient:
         if self._client is not None and self._client.is_connected() and self._authorized:
@@ -290,6 +311,7 @@ class TelegramCollector:
 
         try:
             client = await self._ensure_connected()
+            await self._warm_dialog_cache(client)
         except _CRITICAL_AUTH_ERRORS as exc:
             await self._reset_client()
             raise CriticalTelegramError(
@@ -303,9 +325,25 @@ class TelegramCollector:
             await self._reset_client()
             return []
 
+        joined_chats: list[TelegramChatConfig] = []
+        unjoined_chats: list[TelegramChatConfig] = []
+        for chat_cfg in enabled_chats:
+            key = chat_cfg.target.strip().lower()
+            if key in self._entity_cache or key.lstrip("@") in self._entity_cache:
+                joined_chats.append(chat_cfg)
+            else:
+                unjoined_chats.append(chat_cfg)
+
+        self.unjoined_chats = unjoined_chats
+        log.info(
+            "Telegram routing: %d joined chat(s) via Telethon, %d unjoined -> public t.me/s/ fallback.",
+            len(joined_chats),
+            len(unjoined_chats),
+        )
+
         all_items: list[OrderItem] = []
         lo, hi = self.tg_cfg.pause_between_chats_sec
-        for idx, chat_cfg in enumerate(enabled_chats):
+        for idx, chat_cfg in enumerate(joined_chats):
             if idx > 0 and hi > 0:
                 await asyncio.sleep(random.uniform(lo, hi))
 
@@ -350,11 +388,11 @@ class TelegramCollector:
                         await asyncio.sleep(wait_sec + 1)
                         continue
                     log.warning(
-                        "FloodWait %ds on '%s' is too long; skipping chat.",
+                        "FloodWait %ds on '%s' is too long; pausing remaining Telethon chats this cycle.",
                         wait_sec,
                         chat_cfg.target,
                     )
-                    break
+                    return all_items
                 except _SKIPPABLE_CHAT_ERRORS as exc:
                     log.warning(
                         "Cannot access Telegram chat '%s' (%s): %s. Skipping.",

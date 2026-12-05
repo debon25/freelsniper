@@ -631,8 +631,7 @@ async def fetch_web_boards_items(
         except Exception as exc:
             log.warning("Failed to fetch/parse Onliner Услуги: %s: %s", type(exc).__name__, exc)
 
-        # 5. Freelancer.com Official JSON API
-        all_items.extend(await _fetch_freelancer_com(http, state))
+        # 5. Freelancer.com disabled (no Belarus/crypto payout)
 
         # 6. GitHub Open Bounties
         all_items.extend(await _fetch_github_bounties(http, state, github_token=github_token))
