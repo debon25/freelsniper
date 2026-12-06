@@ -245,7 +245,7 @@
       {
         "target": "@kwork_birzha",
         "title": "Kwork — Свежие заказы",
-        "enabled": true
+        "enabled": false
       },
       {
         "target": "@needdev",
@@ -390,7 +390,7 @@
       {
         "target": "@KworkPulseBot",
         "title": "Бот: KworkPulse (kwork.ru)",
-        "enabled": true
+        "enabled": false
       },
       {
         "target": "@freelansim_ru_bot",
@@ -713,7 +713,10 @@
       "крутку в рулетке",
       "бесплатную подписку",
       "без опыта, всему научим",
-      "телефон или компьютер"
+      "телефон или компьютер",
+      "kwork",
+      "kwork.ru",
+      "кворк"
     ],
     "exclude_regex": [
       "[їєґЇЄҐ]",
