@@ -3,22 +3,28 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 import hashlib
 import json
 import logging
 import re
 import time
+from urllib.parse import urlsplit
 
 import httpx
 
 from .config import FilterConfig, LlmConfig
+from .state import StateStore
 
 log = logging.getLogger(__name__)
 
 _URL_RE = re.compile(r"(?:https?://\S+|t\.me/\S+)", re.IGNORECASE)
 _HASHTAG_RE = re.compile(r"#[\w-]+", re.UNICODE)
 _BOT_HEADER_RE = re.compile(
-    r"(?:^|\n)\s*(?:новый\s+заказ|новый\s+проект|новая\s+задача|источник|биржа|категория|раздел|ссылка|перейти\s+к\s+заказу|подробнее\s+по\s+ссылке)\s*[:—–-]?[^\n]*",
+    r"(?:^|\n)[ \t]*(?:(?:новый\s+заказ|новый\s+проект|новая\s+задача)[ \t]*(?=$|\n)|"
+    r"(?:источник|биржа|категория|раздел|ссылка|перейти\s+к\s+заказу|подробнее\s+по\s+ссылке)"
+    r"[ \t]*[:—–-][^\n]*)",
     re.IGNORECASE | re.UNICODE,
 )
 _NON_WORD_RE = re.compile(r"[^\w\s]+", re.UNICODE)
@@ -40,6 +46,7 @@ _CANONICAL_URL_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         "freelancehunt.com/project/{}",
     ),
     (re.compile(r"(?:^|//)(?:www\.)?kadrof\.ru/work/(\d+)", re.IGNORECASE), "kadrof.ru/work/{}"),
+    (re.compile(r"(?:^|//)(?:www\.)?pchel\.net/jobs/[^?#]+-(\d+)(?:/|$)", re.I), "pchel.net/jobs/{}"),
     (re.compile(r"(?:^|//)s\.onliner\.by/tasks/(\d+)", re.IGNORECASE), "s.onliner.by/tasks/{}"),
 ]
 
@@ -79,6 +86,43 @@ _DEFAULT_LLM_PROMPT = (
     "НЕ отсекай заказы за отзыв, микро-бюджеты или заказы на английском языке.\n"
     'Ответь строго валидным JSON: {"is_order": true/false, "summary": "кратко суть в 1 строку", "budget": "бюджет или null"}.'
 )
+
+
+_HIRING_INTENT_RE = re.compile(
+    r"\[\s*(?:hiring|task)\s*\]|"
+    r"\b(?:нуж(?:ен|на|но|ны)|требуется|ищ(?:у|ем)|закажу|сделайте|разработать|написать|сделать|"
+    r"кто\s+(?:может|возьм[её]тся|сделает|поможет)|"
+    r"необходимо|тз|бюджет|оплач(?:у|иваем)|"
+    r"looking\s+for|need(?:s|ed)?|seek(?:ing)?|want\s+to\s+hire|"
+    r"can\s+(?:you|someone)|budget|commission)\b",
+    re.IGNORECASE,
+)
+_ADVICE_RE = re.compile(
+    r"\b(?:подскажите|посоветуйте|посоветуйте\s+сервис|как\s+(?:мне|самому|вам|подключить|настроить|сделать|написать))\b",
+    re.IGNORECASE,
+)
+_PAID_REQUEST_RE = re.compile(
+    r"\b(?:бюджет|оплач(?:у|иваем)|закажу|ищу\s+(?:разработчик|исполнител)\w*|"
+    r"кто\s+(?:может\s+)?(?:сделает|сделать|напишет|написать|разработает|возьм[её]тся))\b",
+    re.IGNORECASE,
+)
+_CRYPTO_PAYMENT_RE = re.compile(r"\b(?:usdt|usdc|bitcoin|btc|eth|crypto(?:currency)?|крипт\w*)\b", re.I)
+
+
+def has_hiring_intent(text: str) -> bool:
+    return bool(_HIRING_INTENT_RE.search(text)) and (
+        not _ADVICE_RE.search(text) or bool(_PAID_REQUEST_RE.search(text))
+    )
+
+
+def mentions_crypto_payment(text: str) -> bool:
+    return any(
+        _CRYPTO_PAYMENT_RE.search(line) and re.search(
+            r"\b(?:budget|pay(?:ment|ing|able)?|reward|compensation|bounty|бюджет|оплат\w*|\d+)\b",
+            line, re.I,
+        )
+        for line in text.splitlines()
+    )
 
 
 _VALID_FIT_LEVELS = frozenset({"green", "yellow", "red"})
@@ -134,8 +178,15 @@ def extract_canonical_order_key(url: str | None, text: str | None = None) -> str
         candidates.extend(_URL_RE.findall(text))
 
     for candidate in candidates:
+        try:
+            url_parts = urlsplit(candidate.rstrip(".,;:)]"))
+            if url_parts.scheme not in {"https", "http"} or not url_parts.hostname:
+                continue
+        except ValueError:
+            continue
+        candidate_path = url_parts.hostname + url_parts.path
         for pattern, template in _CANONICAL_URL_PATTERNS:
-            match = pattern.search(candidate)
+            match = pattern.match(candidate_path)
             if match:
                 return template.format(match.group(1))
     return None
@@ -171,22 +222,24 @@ def extract_budget(text: str) -> str | None:
     return None
 
 
-def check_level1(text: str, cfg: FilterConfig) -> Level1Result:
+def check_level1(text: str, cfg: FilterConfig, url: str | None = None) -> Level1Result:
     """Apply fast deterministic keyword/regex filtering (Level 1)."""
     stripped = text.strip()
     if len(stripped) < cfg.min_text_length:
         return Level1Result(passed=False, reason="too_short")
 
+    excluded_input = f"{stripped}\n{url}" if url else stripped
     lowered = stripped.lower()
+    lowered_for_exclusions = excluded_input.lower()
 
     for kw in cfg.exclude_keywords:
         kw_clean = kw.strip().lower()
-        if kw_clean and kw_clean in lowered:
+        if kw_clean and kw_clean in lowered_for_exclusions:
             return Level1Result(passed=False, reason="exclude_keyword", matched_rule=kw)
 
     for pattern in cfg.exclude_regex:
         try:
-            if re.search(pattern, stripped, re.IGNORECASE | re.UNICODE):
+            if re.search(pattern, excluded_input, re.IGNORECASE | re.UNICODE):
                 return Level1Result(passed=False, reason="exclude_regex", matched_rule=pattern)
         except re.error as exc:
             log.warning("Invalid exclude_regex '%s': %s", pattern, exc)
@@ -222,29 +275,9 @@ _GEMINI_MIN_INTERVAL_SEC = 4.2
 _last_gemini_call_ts: float = 0.0
 
 
-async def check_level2_gemini(
-    text: str,
-    llm_cfg: LlmConfig,
-    api_key: str | None,
-    client: httpx.AsyncClient | None = None,
-) -> Level2Result:
-    """Validate order via Gemini API. Fail-open on any API, timeout, or JSON error."""
-    global _last_gemini_call_ts
-    if not llm_cfg.enabled or not api_key:
-        return Level2Result(is_order=True, used_llm=False)
-
-    # Throttle only real network calls (skip sleep when a mock client is injected in tests)
-    if client is None or not isinstance(getattr(client, "_transport", None), httpx.MockTransport):
-        elapsed = time.monotonic() - _last_gemini_call_ts
-        if _last_gemini_call_ts > 0 and elapsed < _GEMINI_MIN_INTERVAL_SEC:
-            await asyncio.sleep(_GEMINI_MIN_INTERVAL_SEC - elapsed)
-
+def _gemini_payload(text: str, llm_cfg: LlmConfig) -> dict:
     prompt = (llm_cfg.prompt or _DEFAULT_LLM_PROMPT).strip()
     full_input = f"{prompt}\n\nСообщение:\n{text[:3000]}"
-    url = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{llm_cfg.model}:generateContent"
-    )
     payload = {
         "contents": [{"parts": [{"text": full_input}]}],
         "generationConfig": {
@@ -253,104 +286,154 @@ async def check_level2_gemini(
         },
     }
 
-    owns_client = client is None
-    http = client or httpx.AsyncClient(timeout=httpx.Timeout(llm_cfg.timeout_sec))
+    return payload
+
+
+def _parse_gemini_response(resp: httpx.Response) -> Level2Result:
+    body = resp.json()
+    candidates = body.get("candidates") or []
+    parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
+    raw_text = parts[0].get("text", "") if parts else ""
+    if not raw_text:
+        raise ValueError("Empty Gemini response text")
+
+    parsed = json.loads(_strip_code_fences(raw_text))
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("is_order"), bool):
+        raise ValueError("Gemini JSON missing boolean 'is_order'")
+
+    summary = parsed.get("summary")
+    if summary is not None:
+        summary = str(summary).strip() or None
+
+    budget = parsed.get("budget")
+    if budget is not None:
+        budget_str = str(budget).strip()
+        budget = None if budget_str.lower() in ("", "null", "none", "не указан") else budget_str
+
+    raw_fit_level = parsed.get("fit_level")
+    fit_level: str | None = None
+    if isinstance(raw_fit_level, str):
+        candidate_level = raw_fit_level.strip().lower()
+        if candidate_level in _VALID_FIT_LEVELS:
+            fit_level = candidate_level
+
+    raw_fit_reason = parsed.get("fit_reason")
+    fit_reason: str | None = None
+    if raw_fit_reason is not None:
+        cleaned_reason = _WHITESPACE_RE.sub(" ", str(raw_fit_reason)).strip()
+        if cleaned_reason and cleaned_reason.lower() not in ("null", "none"):
+            fit_reason = cleaned_reason
+
+    raw_reply_draft = parsed.get("reply_draft")
+    reply_draft: str | None = None
+    if raw_reply_draft is not None:
+        cleaned_draft = "\n".join(
+            _WHITESPACE_RE.sub(" ", line).strip()
+            for line in str(raw_reply_draft).splitlines()
+            if line.strip()
+        ).strip()
+        if cleaned_draft and cleaned_draft.lower() not in ("null", "none"):
+            reply_draft = cleaned_draft
+
+    raw_reason = parsed.get("reason")
+    reason: str | None = None
+    if raw_reason is not None:
+        cleaned_r = _WHITESPACE_RE.sub(" ", str(raw_reason)).strip()
+        if cleaned_r and cleaned_r.lower() not in ("null", "none"):
+            reason = cleaned_r
+
+    return Level2Result(
+        is_order=parsed["is_order"],
+        summary=summary,
+        budget=budget,
+        fit_level=fit_level,
+        fit_reason=fit_reason,
+        reply_draft=reply_draft,
+        reason=reason,
+        used_llm=True,
+    )
+
+
+def _gemini_cooldown(response: httpx.Response, now: float) -> tuple[str, float, str]:
+    retry_after = response.headers.get("Retry-After", "")
+    hints = []
     try:
-        resp: httpx.Response | None = None
-        is_mock = isinstance(getattr(http, "_transport", None), httpx.MockTransport)
-        for attempt in range(3):
+        error = response.json().get("error") or {}
+        for detail in error.get("details") or []:
+            retry_after = detail.get("retryDelay") or retry_after
+            for violation in detail.get("violations") or []:
+                hints.extend(str(violation.get(key, "")) for key in ("quotaId", "quotaMetric"))
+        message = str(error.get("message", ""))
+    except (ValueError, AttributeError, TypeError):
+        message = response.text[:1000]
+
+    delay = 0.0
+    if isinstance(retry_after, str) and re.fullmatch(r"\d{1,8}(?:\.\d{1,9})?s?", retry_after):
+        delay = float(retry_after.removesuffix("s"))
+    metric = " ".join(hints) + " " + message
+    detail_summary = ", ".join(
+        hint for hint in hints if re.fullmatch(r"[a-zA-Z0-9._/-]{1,120}", hint)
+    )[:240]
+
+    if response.status_code == 429:
+        if re.search(r"per[ _-]?day|daily|\bRPD\b", metric, re.I):
+            pacific = datetime.fromtimestamp(now, ZoneInfo("America/Los_Angeles"))
+            reset = (pacific + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+            return "rpd", max(delay, reset.timestamp() - now), detail_summary
+        if re.search(r"per[ _-]?minute|\b(?:RPM|TPM)\b", metric, re.I):
+            return "minute_quota", max(delay, 60), detail_summary
+        return "quota_429", max(delay, 120), detail_summary
+    minimum = 3600 if response.status_code in {400, 401, 403, 404} else 60
+    return f"http_{response.status_code}", max(delay, minimum), detail_summary
+
+
+async def check_level2_gemini(
+    text: str,
+    llm_cfg: LlmConfig,
+    api_key: str | None,
+    client: httpx.AsyncClient | None = None,
+    state: StateStore | None = None,
+) -> Level2Result:
+    """Try configured Gemini models once each, honoring persisted provider backoff."""
+    global _last_gemini_call_ts
+    if not llm_cfg.enabled:
+        return Level2Result(is_order=False, fallback_reason="disabled")
+    if not api_key:
+        return Level2Result(is_order=False, fallback_reason="missing_api_key")
+
+    owns_client = client is None
+    http = client or httpx.AsyncClient()
+    last_reason = "cooldown"
+    try:
+        for model in dict.fromkeys((llm_cfg.model, *llm_cfg.fallback_models)):
+            key = f"gemini:{model}"
+            if state is not None and state.backoff_until(key) > time.time():
+                continue
+            elapsed = time.monotonic() - _last_gemini_call_ts
+            if _last_gemini_call_ts > 0 and elapsed < _GEMINI_MIN_INTERVAL_SEC:
+                await asyncio.sleep(_GEMINI_MIN_INTERVAL_SEC - elapsed)
             _last_gemini_call_ts = time.monotonic()
-            resp = await http.post(
-                url,
-                headers={
-                    "Content-Type": "application/json",
-                    "x-goog-api-key": api_key,
-                },
-                json=payload,
-                timeout=llm_cfg.timeout_sec,
-            )
-            if resp.status_code not in (429, 503) or attempt == 2:
-                break
-            await asyncio.sleep(0.01 if is_mock else 10.0 * (attempt + 1))
-
-        assert resp is not None
-        if resp.status_code != 200:
-            log.warning("Gemini API HTTP %d; falling back to Level 1.", resp.status_code)
-            return Level2Result(
-                is_order=True,
-                used_llm=False,
-                fallback_reason=f"http_{resp.status_code}",
-            )
-
-        body = resp.json()
-        candidates = body.get("candidates") or []
-        parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
-        raw_text = parts[0].get("text", "") if parts else ""
-        if not raw_text:
-            raise ValueError("Empty Gemini response text")
-
-        parsed = json.loads(_strip_code_fences(raw_text))
-        if not isinstance(parsed, dict) or not isinstance(parsed.get("is_order"), bool):
-            raise ValueError("Gemini JSON missing boolean 'is_order'")
-
-        summary = parsed.get("summary")
-        if summary is not None:
-            summary = str(summary).strip() or None
-
-        budget = parsed.get("budget")
-        if budget is not None:
-            budget_str = str(budget).strip()
-            budget = None if budget_str.lower() in ("", "null", "none", "не указан") else budget_str
-
-        raw_fit_level = parsed.get("fit_level")
-        fit_level: str | None = None
-        if isinstance(raw_fit_level, str):
-            candidate_level = raw_fit_level.strip().lower()
-            if candidate_level in _VALID_FIT_LEVELS:
-                fit_level = candidate_level
-
-        raw_fit_reason = parsed.get("fit_reason")
-        fit_reason: str | None = None
-        if raw_fit_reason is not None:
-            cleaned_reason = _WHITESPACE_RE.sub(" ", str(raw_fit_reason)).strip()
-            if cleaned_reason and cleaned_reason.lower() not in ("null", "none"):
-                fit_reason = cleaned_reason
-
-        raw_reply_draft = parsed.get("reply_draft")
-        reply_draft: str | None = None
-        if raw_reply_draft is not None:
-            cleaned_draft = "\n".join(
-                _WHITESPACE_RE.sub(" ", line).strip()
-                for line in str(raw_reply_draft).splitlines()
-                if line.strip()
-            ).strip()
-            if cleaned_draft and cleaned_draft.lower() not in ("null", "none"):
-                reply_draft = cleaned_draft
-
-        raw_reason = parsed.get("reason")
-        reason: str | None = None
-        if raw_reason is not None:
-            cleaned_r = _WHITESPACE_RE.sub(" ", str(raw_reason)).strip()
-            if cleaned_r and cleaned_r.lower() not in ("null", "none"):
-                reason = cleaned_r
-
-        return Level2Result(
-            is_order=parsed["is_order"],
-            summary=summary,
-            budget=budget,
-            fit_level=fit_level,
-            fit_reason=fit_reason,
-            reply_draft=reply_draft,
-            reason=reason,
-            used_llm=True,
-        )
-    except Exception as exc:
-        log.warning("Gemini Level 2 failed (%s); falling back to Level 1 (fail-open).", exc)
-        return Level2Result(
-            is_order=True,
-            used_llm=False,
-            fallback_reason=type(exc).__name__,
-        )
+            try:
+                response = await http.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                    headers={"x-goog-api-key": api_key},
+                    json=_gemini_payload(text, llm_cfg),
+                    timeout=llm_cfg.timeout_sec,
+                    follow_redirects=False,
+                )
+                if response.status_code == 200:
+                    return _parse_gemini_response(response)
+                last_reason, delay, details = _gemini_cooldown(response, time.time())
+                log.warning("Gemini %s HTTP %d (%s; backoff %.0fs; quota metadata: %s).",
+                            model, response.status_code, last_reason, delay, details or "unavailable")
+            except (httpx.HTTPError, ValueError, AttributeError, TypeError, IndexError) as exc:
+                last_reason = type(exc).__name__
+                log.warning("Gemini %s failed (%s).", model, last_reason)
+                # Malformed output can be specific to the candidate.
+                delay = 60 if isinstance(exc, httpx.HTTPError) else 0
+            if state is not None and delay:
+                state.set_backoff(key, time.time() + delay)
+        return Level2Result(is_order=False, fallback_reason=last_reason)
     finally:
         if owns_client:
             await http.aclose()

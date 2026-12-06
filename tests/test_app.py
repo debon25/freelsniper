@@ -147,7 +147,8 @@ def test_filter_cases_dataset() -> None:
     assert not failures, "Filter case mismatches:\n" + "\n".join(failures)
 
 
-def test_level2_gemini_responses_and_fail_open() -> None:
+def test_level2_gemini_responses_and_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr('src.filters._GEMINI_MIN_INTERVAL_SEC', 0)
     llm_cfg = LlmConfig(enabled=True, model="gemini-2.5-flash-lite", timeout_sec=5.0, prompt="Test")
 
     async def _run() -> None:
@@ -238,27 +239,27 @@ def test_level2_gemini_responses_and_fail_open() -> None:
             assert res.is_order is False
             assert res.used_llm is True
 
-        # 3. HTTP 500 -> fail-open (order is NOT lost, LLM fields stay None)
+        # 3. HTTP 500 -> deferred without AI approval
         def handler_err(request: httpx.Request) -> httpx.Response:
             return httpx.Response(500, text="Internal Server Error")
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler_err)) as client:
             res = await check_level2_gemini("Нужен бот", llm_cfg, "secret-key", client=client)
-            assert res.is_order is True
+            assert res.is_order is False
             assert res.used_llm is False
             assert res.fallback_reason == "http_500"
             assert res.fit_level is None
             assert res.fit_reason is None
             assert res.reply_draft is None
 
-        # 4. Malformed JSON -> fail-open
+        # 4. Malformed JSON -> deferred without AI approval
         def handler_bad_json(request: httpx.Request) -> httpx.Response:
             body = {"candidates": [{"content": {"parts": [{"text": "not valid json"}]}}]}
             return httpx.Response(200, json=body)
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler_bad_json)) as client:
             res = await check_level2_gemini("Нужен бот", llm_cfg, "secret-key", client=client)
-            assert res.is_order is True
+            assert res.is_order is False
             assert res.used_llm is False
 
     asyncio.run(_run())
@@ -599,7 +600,11 @@ def test_compute_sleep_seconds_day_and_night() -> None:
     assert compute_sleep_seconds(datetime(2026, 12, 5, 6, 0, tzinfo=timezone.utc)) == 180
 
 
-def test_extract_bot_order_url_from_entities_and_skip_self_bot() -> None:
+@pytest.mark.parametrize("bot", [
+    "KworkPulseBot", "FL_StarBot", "Freelance_find_bot", "Zafyr_bot",
+    "golubin_bot", "LeadRadarBot", "oruntbot",
+])
+def test_extract_bot_order_url_from_entities_and_skip_self_bot(bot: str) -> None:
     from types import SimpleNamespace
     from src.telegram_source import _extract_bot_order_url
 
@@ -607,75 +612,90 @@ def test_extract_bot_order_url_from_entities_and_skip_self_bot() -> None:
         reply_markup=SimpleNamespace(
             rows=[
                 SimpleNamespace(
-                    buttons=[SimpleNamespace(url="https://t.me/FL_StarBot?start=ref")]
+                    buttons=[SimpleNamespace(url=f"https://t.me/{bot}?start=ref")]
                 )
             ]
         ),
         entities=[
-            SimpleNamespace(url="https://t.me/FL_StarBot"),
+            SimpleNamespace(url=f"https://t.me/{bot}"),
             SimpleNamespace(url="https://kwork.ru/projects/123456/view"),
         ],
     )
     assert (
-        _extract_bot_order_url(msg_with_entity, "Новый заказ! Открыть проект", "FL_StarBot")
+        _extract_bot_order_url(msg_with_entity, "Новый заказ! Открыть проект", bot)
         == "https://kwork.ru/projects/123456/view"
     )
 
     msg_only_self = SimpleNamespace(
         reply_markup=None,
-        entities=[SimpleNamespace(url="https://t.me/FL_StarBot")],
+        entities=[SimpleNamespace(url=f"https://t.me/{bot}")],
     )
-    assert _extract_bot_order_url(msg_only_self, "Текст без внешней ссылки", "FL_StarBot") is None
+    assert _extract_bot_order_url(msg_only_self, "Текст без внешней ссылки", bot) is None
 
     # Strict regex: FL_StarBot must NOT match FL_StarBot_extra
     msg_similar_name = SimpleNamespace(
         reply_markup=None,
-        entities=[SimpleNamespace(url="https://t.me/FL_StarBot_extra/10")],
+        entities=[SimpleNamespace(url=f"https://t.me/{bot}_extra/10")],
     )
     assert (
-        _extract_bot_order_url(msg_similar_name, "Заказ", "FL_StarBot")
-        == "https://t.me/FL_StarBot_extra/10"
+        _extract_bot_order_url(msg_similar_name, "Заказ", bot)
+        == f"https://t.me/{bot}_extra/10"
     )
 
 
-def test_gemini_retries_on_429_and_503(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def _no_sleep(_sec: float) -> None:
-        return None
+@pytest.mark.parametrize(("quota_id", "expected_delay"), [
+    ("GenerateRequestsPerDayPerProjectPerModel-FreeTier", 3605),
+    ("GenerateRequestsPerMinutePerProjectPerModel-FreeTier", 75),
+])
+def test_gemini_quota_fallback_survives_shift(
+    quota_id: str, expected_delay: int, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog,
+) -> None:
+    now = datetime(2026, 12, 6, 7, tzinfo=timezone.utc).timestamp()
+    monkeypatch.setattr("src.filters.time.time", lambda: now)
+    monkeypatch.setattr("src.filters._GEMINI_MIN_INTERVAL_SEC", 0)
+    cfg = LlmConfig(enabled=True, model="primary", fallback_models=["reserve"])
+    state = StateStore(tmp_path / "state.json")
+    calls = []
 
-    monkeypatch.setattr("src.filters.asyncio.sleep", _no_sleep)
-    llm_cfg = LlmConfig(enabled=True, model="gemini-2.5-flash-lite", timeout_sec=5.0, prompt="Test")
-    attempts = 0
+    def handler(request: httpx.Request) -> httpx.Response:
+        model = request.url.path.rsplit("/", 1)[-1].split(":")[0]
+        calls.append(model)
+        if model == "primary":
+            return httpx.Response(429, json={"error": {
+                "message": "do not log this sensitive body sample",
+                "details": [
+                    {"violations": [{"quotaId": quota_id}]},
+                    {"retryDelay": f"{expected_delay}s"},
+                ],
+            }})
+        return httpx.Response(503)
 
-    def handler_retry(request: httpx.Request) -> httpx.Response:
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
-            return httpx.Response(429, text="Rate limit")
-        if attempts == 2:
-            return httpx.Response(503, text="Overloaded")
-        return httpx.Response(
-            200,
-            json={
-                "candidates": [
-                    {
-                        "content": {
-                            "parts": [
-                                {"text": '{"is_order": true, "summary": "OK after retry", "budget": null}'}
-                            ]
-                        }
-                    }
-                ]
-            },
-        )
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            result = await check_level2_gemini("Текст", cfg, "test-key", client, state)
+            assert not result.is_order and result.fallback_reason == "http_503"
+            assert state.backoff_until("gemini:primary") == now + expected_delay
+            assert state.backoff_until("gemini:reserve") == now + 60
+            assert quota_id in caplog.text
+            assert "sensitive body" not in caplog.text
 
-    async def _run() -> None:
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler_retry)) as client:
-            res = await check_level2_gemini("Нужен бот", llm_cfg, "key", client=client)
-            assert res.used_llm is True
-            assert res.summary == "OK after retry"
-            assert attempts == 3
+            state.save()
+            restored = StateStore(state.path)
+            restored.load()
+            result = await check_level2_gemini("Другой текст", cfg, "test-key", client, restored)
+            assert not result.used_llm and result.fallback_reason == "cooldown"
 
-    asyncio.run(_run())
+    asyncio.run(run())
+    assert calls == ["primary", "reserve"]
+
+
+def test_gemini_day_without_retry_hint_resets_at_pacific_midnight() -> None:
+    from src.filters import _gemini_cooldown
+
+    now = datetime(2026, 7, 5, 6, tzinfo=timezone.utc).timestamp()
+    response = httpx.Response(429, json={"error": {"message": "daily request limit exceeded"}})
+    category, delay, _ = _gemini_cooldown(response, now)
+    assert (category, delay) == ("rpd", 3600)
 
 
 def test_rss_cold_start_24h_and_warm_detection(tmp_path: Path) -> None:
@@ -893,3 +913,342 @@ def test_reddit_source_keeps_only_hiring_and_task(tmp_path: Path) -> None:
     assert items[0].url == "https://www.reddit.com/r/forhire/comments/abc1/need_python_bot/"
     assert items[1].item_id == "reddit:r/forhire|abc3"
     assert state.is_rss_seen("reddit:r/forhire", "abc2") is True
+
+
+def test_chat_intent_and_url_exclusions() -> None:
+    from src.filters import has_hiring_intent, mentions_crypto_payment
+
+    cfg = load_config()
+    for message in (
+        "Вчера интеграция через API упала, сегодня вроде поднялась",
+        "Кто пользуется дашбордом? Хочу понять есть ли там API",
+        "Подскажите, нужен парсер, чтобы быстро посмотреть данные. Есть готовые?",
+    ):
+        assert check_level1(message, cfg.filters).passed
+        assert not has_hiring_intent(message)
+    assert has_hiring_intent("Подскажите, кто сделает бота на Python?")
+    assert not has_hiring_intent("Как сделать парсер на Python самому?")
+    assert has_hiring_intent("[Hiring] Build an automation script, payment 150 USDT")
+    assert mentions_crypto_payment("Automation script\nPayment 150 USDT")
+    assert not mentions_crypto_payment("Build a cryptocurrency dashboard\nBudget 150 USD")
+    assert not check_level1("Нужно написать парсер данных на Python", cfg.filters, "https://shop.ua/task").passed
+    assert compute_canonical_hash("https://example.com/?target=https://www.fl.ru/projects/12") is None
+    assert compute_text_hash("Новый заказ: Настроить Python") != compute_text_hash("Новый заказ: Настроить aiogram")
+
+
+def test_collectors_retry_without_losing_orders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.config import EnvSettings
+    from src.filters import Level2Result
+    from src.main import _run_one_cycle
+
+    state = StateStore(tmp_path / "cycle.json")
+    cfg = load_config()
+    env = EnvSettings(None, None, None, None, None, "test-key", None, None)
+    pub = datetime.now(timezone.utc)
+    alerts = []
+    sends = []
+    requests = []
+    online = False
+    delivery_ok = False
+
+    def tg_item(message_id, text):
+        return OrderItem(
+            "telegram", "Тест", f"@chat:{message_id}", text,
+            url=f"https://t.me/chat/{message_id}", published_at=pub,
+            telegram_target="chat", telegram_message_id=message_id,
+        )
+
+    class Notifier:
+        async def send_order(self, item, **kwargs):
+            sends.append(item.item_id)
+            return delivery_ok
+
+        async def send_critical_alert(self, key, message, store):
+            if store.should_send_critical_alert(key):
+                alerts.append(key)
+                store.record_critical_alert(key)
+
+    async def fetch_web(config, store, client, scan_ids):
+        scan_ids["chat"] = 14
+        return [
+            item for item in (
+                tg_item(10, "Вчера у меня снова перестал работать дашборд"),
+                tg_item(11, "Нужен бот для заявок с базой SQLite"),
+                tg_item(13, "Ищу разработчика парсера цен на Playwright"),
+            ) if item.telegram_message_id > (store.get_telegram_last_id("chat") or 0)
+        ]
+
+    async def fetch_rss(feeds, store, client):
+        if store.is_rss_seen("feed", "19"):
+            return []
+        return [OrderItem("rss", "Тест", "feed|19", "Сделать бота для сбора заявок в Telegram", published_at=pub)]
+
+    async def empty(*args, **kwargs):
+        return []
+
+    async def llm(text, *args, **kwargs):
+        requests.append(text)
+        if not online:
+            return Level2Result(False, fallback_reason="rpd")
+        return Level2Result(True, used_llm=True)
+
+    for target, mock in {
+        "fetch_telegram_web_items": fetch_web, "fetch_rss_items": fetch_rss,
+        "fetch_freelance_ru_items": empty, "fetch_web_boards_items": empty,
+        "fetch_reddit_items": empty, "check_level2_gemini": llm,
+    }.items():
+        monkeypatch.setattr("src.main." + target, mock)
+
+    async def run():
+        nonlocal state, online, delivery_ok
+        async with httpx.AsyncClient() as client:
+            for _ in range(2):
+                await _run_one_cycle(cfg, env, state, Notifier(), client, None, dry_run=True)
+                assert state.get_telegram_last_id("@chat") == 10
+                assert not state.is_rss_seen("feed", "19")
+                state.save()
+                state = StateStore(state.path)
+                state.load()
+            assert alerts == ["gemini_unavailable"]
+            assert sends == []
+            assert all("дашборд" not in text for text in requests)
+            online = True
+            await _run_one_cycle(cfg, env, state, Notifier(), client, None, dry_run=True)
+            assert sends == ["@chat:11", "feed|19"]
+            assert state.get_telegram_last_id("chat") == 10
+            assert not state.is_rss_seen("feed", "19")
+            delivery_ok = True
+            await _run_one_cycle(cfg, env, state, Notifier(), client, None, dry_run=True)
+            assert sends[-3:] == ["@chat:11", "@chat:13", "feed|19"]
+            assert state.get_telegram_last_id("chat") == 14
+            assert state.is_rss_seen("feed", "19")
+
+    asyncio.run(run())
+
+
+def test_telethon_reads_oldest_unseen_first_and_stages_cursor(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from src.config import TelegramChatConfig, TelegramConfig
+    from src.telegram_source import _fetch_single_chat
+
+    state = StateStore(tmp_path / "state.json")
+    state.set_telegram_last_id("@cHaT", 10)
+    calls = []
+    scans = {}
+
+    class Client:
+        async def iter_messages(self, entity, **kwargs):
+            calls.append(kwargs)
+            yield SimpleNamespace(id=11, raw_text="Нужен бот", sender=None)
+            yield SimpleNamespace(id=12, raw_text="", sender=None)
+
+    items = asyncio.run(_fetch_single_chat(
+        Client(), TelegramChatConfig("@Chat", "Чат"), TelegramConfig(max_messages_per_chat=2),
+        state, {"chat": SimpleNamespace(username="chat")}, scans,
+    ))
+    assert calls == [{"min_id": 10, "limit": 2, "reverse": True}]
+    assert [item.telegram_message_id for item in items] == [11]
+    assert scans == {"chat": 12}
+    assert state.get_telegram_last_id("chat") == 10
+
+
+def test_tme_web_catches_up_and_shares_canonical_cursor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.config import TelegramChatConfig, TelegramConfig
+    from src.telegram_web_source import fetch_telegram_web_items
+
+    state = StateStore(tmp_path / "state.json")
+    state.set_telegram_last_id("chat", 10)
+    now = datetime.now(timezone.utc).isoformat()
+    scans = {}
+    seen_before = []
+
+    def handler(request):
+        before = request.url.params.get("before")
+        seen_before.append(before)
+        ids = [12, 13] if before is None else [10, 11]
+        return httpx.Response(200, text="".join(
+            f'<div class="tgme_widget_message_wrap"><div data-post="Chat/{mid}">'
+            f'<div class="tgme_widget_message_text">Нужен <a href="https://kwork.ru/projects/{mid}">бот</a></div>'
+            f'<time datetime="{now}"></time></div></div>' for mid in ids
+        ))
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            items = await fetch_telegram_web_items(
+                TelegramConfig(chats=[TelegramChatConfig("@Chat", "Чат")]), state, client, scans,
+            )
+        assert [item.telegram_message_id for item in items] == [11, 12, 13]
+        assert items[0].url == "https://kwork.ru/projects/11"
+
+    asyncio.run(run())
+    assert seen_before == [None, "12"]
+    assert scans == {"chat": 13} and state.get_telegram_last_id("@CHAT") == 10
+
+
+def test_state_rejects_bad_values_and_keeps_cooldowns_independent(tmp_path: Path) -> None:
+    state = StateStore(tmp_path / "state.json")
+    state.path.write_text('{"last_critical_alert":{"key":"telegram_auth","timestamp":100}}')
+    state.load()
+    state.record_critical_alert("gemini_unavailable", now=101)
+    assert not state.should_send_critical_alert("telegram_auth", now=102)
+    assert not state.should_send_critical_alert("gemini_unavailable", now=102)
+
+    assert state.save()
+    state.load()
+    assert not state.should_send_critical_alert("telegram_auth", now=102)
+    with pytest.raises(StateError):
+        StateStore.decode(b'{"seen_hashes":{"key":NaN}}')
+    with pytest.raises(StateError):
+        StateStore.decode(b'{"version":99}')
+
+
+def test_pchel_keeps_only_recent_dated_items(tmp_path: Path) -> None:
+    from src.web_boards_source import parse_pchel_html
+
+    state = StateStore(tmp_path / "state.json")
+    now = datetime(2026, 12, 6, 12, tzinfo=timezone.utc)
+    url = "https://pchel.net/jobs/programming/"
+    html = "".join(
+        f'<div class="project-block-cont"><div class="date">{date}</div>'
+        f'<div class="project-title"><a href="/jobs/programming/task-{i}/">Python-проект</a></div></div>'
+        for i, date in enumerate(("Срочный проект", "2 дня назад", "час назад"), 1)
+    )
+    items = parse_pchel_html(html, url, state=state, now_utc=now)
+    assert [item.item_id for item in items] == [f"{url}|3"]
+    assert items[0].published_at == now - timedelta(hours=1)
+    assert state.rss_seen == {}
+
+
+def test_source_http_backoffs_do_not_block_other_feeds(tmp_path: Path) -> None:
+    from src.reddit_source import fetch_reddit_items
+
+    state = StateStore(tmp_path / "state.json")
+    feed = RssFeedConfig("FL.ru", "https://www.fl.ru/rss/all.xml")
+    calls = []
+
+    def handler(request):
+        if request.url.host == "www.fl.ru":
+            calls.append("fl.ru")
+            return httpx.Response(403)
+        sub = request.url.params["subreddit"]
+        calls.append(sub)
+        assert request.url.params["after"] == "36h"
+        if sub == "flaky":
+            return httpx.Response(422, json={"error": "Timeout"})
+        return httpx.Response(200, json={"data": []})
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            for _ in range(2):
+                await fetch_rss_items([feed], state, client)
+                await fetch_reddit_items(state, client, subreddits=("flaky", "healthy"))
+
+    asyncio.run(run())
+    assert calls == ["fl.ru", "flaky", "healthy", "healthy"]
+
+
+def test_gemini_switches_to_reserve_and_keeps_using_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("src.filters._GEMINI_MIN_INTERVAL_SEC", 0)
+    state = StateStore(tmp_path / "state.json")
+    cfg = LlmConfig(enabled=True, model="primary", fallback_models=["reserve"])
+    calls = []
+
+    def handler(request):
+        model = request.url.path.rsplit("/", 1)[-1].split(":")[0]
+        calls.append(model)
+        if model == "primary":
+            return httpx.Response(429, json={"error": {"message": "requests per day limit exceeded"}})
+        return httpx.Response(200, json={
+            "candidates": [{"content": {"parts": [{"text": '{"is_order":true,"summary":"OK"}'}]}}],
+        })
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            for _ in range(2):
+                result = await check_level2_gemini("Текст", cfg, "test-key", client, state)
+                assert result.used_llm and result.is_order and result.summary == "OK"
+
+    asyncio.run(run())
+    assert calls == ["primary", "reserve", "reserve"]
+
+
+def test_flood_wait_pauses_next_telethon_cycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from telethon.errors import FloodWaitError
+    from src.config import EnvSettings, TelegramChatConfig, TelegramConfig
+    from src.telegram_source import TelegramCollector
+
+    state = StateStore(tmp_path / "state.json")
+    calls = []
+
+    async def connect():
+        calls.append("connect")
+        raise FloodWaitError(request=None, capture=36000)
+
+    collector = TelegramCollector(
+        TelegramConfig(chats=[TelegramChatConfig("@chat", "Чат")]),
+        EnvSettings(1, "fake", "fake", None, None, None, None, None),
+    )
+    monkeypatch.setattr(collector, "_ensure_connected", connect)
+    assert asyncio.run(collector.fetch_items(state, {})) == []
+    state.save()
+    state.load()
+    assert state.backoff_until("telegram:history") > time.time() + 35990
+    assert asyncio.run(collector.fetch_items(state, {})) == []
+    assert calls == ["connect"]
+
+
+def test_restore_legacy_snapshot_without_writing_and_reject_same_sequence(tmp_path: Path) -> None:
+    raw_state = b'{"version":1,"sequence":5,"telegram_last_ids":{"@ChaT":4},"rss_seen":{"feed|private-guid":10}}'
+    asset = {
+        "id": 100, "name": "state-00000000000000000005-aaaaaaaaaaaa.json",
+        "digest": "sha256:" + hashlib.sha256(raw_state).hexdigest(),
+    }
+    assets = [asset]
+    state = StateStore(tmp_path / "state.json")
+
+    def handler(request):
+        if request.url.path.endswith("monitor-state"):
+            return httpx.Response(200, json={"id": 1, "assets": assets})
+        return httpx.Response(200, content=raw_state)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            gh = GitHubStateSync("owner/repo", "test-token", state, client=client)
+            await gh.restore(write_local=False)
+            assert not state.path.exists()
+            assert state.get_telegram_last_id("chat") == 4
+            assert state.is_rss_seen("feed", "private-guid")
+            assert "private-guid" not in repr(state.to_payload())
+            assets.append({**asset, "id": 101, "name": "state-00000000000000000005-bbbbbbbbbbbb.json"})
+            with pytest.raises(StateError, match="same sequence"):
+                await gh.restore(write_local=False)
+
+    asyncio.run(run())
+
+
+def test_notifier_requires_confirmed_success_and_hides_ci_dry_run(capsys) -> None:
+    item = OrderItem("telegram", "Тест", "@chat:1", "Текст закрытого чата")
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json={"ok": False}),
+        )) as client:
+            assert not await TelegramNotifier("test", "1", client=client).send_order(item)
+            assert await TelegramNotifier(
+                None, None, dry_run=True, client=client, show_dry_run_cards=False,
+            ).send_order(item)
+
+    asyncio.run(run())
+    assert capsys.readouterr().out == ""
+
+
+def test_notifier_escapes_just_published_and_bounds_llm_fields() -> None:
+    now = datetime.now(timezone.utc)
+    item = OrderItem("telegram", "Тест", "@chat:1", "Текст", published_at=now)
+    card = format_order_html(
+        item, summary="&" * 10000, budget="<" * 10000, fit_level="green",
+        fit_reason=">" * 10000, now_utc=now,
+    )
+    assert "⏱ &lt;1 мин" in card
+    assert len(card) <= TELEGRAM_MAX_HTML_LENGTH
+    assert card.endswith("</blockquote>")

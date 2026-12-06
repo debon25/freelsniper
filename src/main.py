@@ -3,21 +3,27 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import hashlib
 import logging
+import os
 import signal
 import sys
 import time
 
 import httpx
 
-from .config import AppConfig, EnvSettings, OrderItem, TelegramConfig, load_config, load_env
+from .config import AppConfig, EnvSettings, OrderItem, load_config, load_env
 from .filters import (
     check_level1,
     check_level2_gemini,
     compute_canonical_hash,
     compute_text_hash,
     extract_budget,
+    has_hiring_intent,
+    mentions_crypto_payment,
+    normalize_for_dedup,
 )
 from .freelance_ru_source import fetch_freelance_ru_items
 from .notifier import TelegramNotifier
@@ -39,10 +45,8 @@ def _configure_logging(verbose: bool) -> None:
         datefmt="%H:%M:%S",
     )
     # Keep noisy libraries quiet unless verbose
-    if not verbose:
-        logging.getLogger("httpx").setLevel(logging.WARNING)
-        logging.getLogger("httpcore").setLevel(logging.WARNING)
-        logging.getLogger("telethon").setLevel(logging.WARNING)
+    for library in ("httpx", "httpcore", "telethon"):
+        logging.getLogger(library).setLevel(logging.WARNING)
 
 
 def _mark_rss_item_seen(item: OrderItem, state: StateStore) -> None:
@@ -85,29 +89,18 @@ async def _run_one_cycle(
         log.info("Pruned %d expired state entries.", removed)
 
     collected: list[OrderItem] = []
+    scans: dict[str, int] = {}
+    web_cfg = cfg.telegram
 
     if tg_collector is not None and env.has_telegram_credentials:
         try:
-            tg_items = await tg_collector.fetch_items(state)
-            collected.extend(tg_items)
-            state.clear_critical_alert("telegram_auth")
-            if tg_collector.unjoined_chats:
-                web_cfg = TelegramConfig(
-                    chats=tg_collector.unjoined_chats,
-                    pause_between_chats_sec=cfg.telegram.pause_between_chats_sec,
-                    initial_fetch_limit=cfg.telegram.initial_fetch_limit,
-                    initial_max_age_hours=cfg.telegram.initial_max_age_hours,
-                    max_messages_per_chat=cfg.telegram.max_messages_per_chat,
-                )
-                tg_web_items = await fetch_telegram_web_items(web_cfg, state, client=http_client)
-                collected.extend(tg_web_items)
+            collected.extend(await tg_collector.fetch_items(state, scans))
+            web_cfg = replace(cfg.telegram, chats=tg_collector.unjoined_chats)
         except CriticalTelegramError as exc:
+            scans.clear()
             log.error("Critical Telegram error: %s", exc)
             await notifier.send_critical_alert("telegram_auth", str(exc), state)
-    else:
-        log.info("TG_STRING_SESSION not set; using public t.me/s/ web preview for open channels.")
-        tg_web_items = await fetch_telegram_web_items(cfg.telegram, state, client=http_client)
-        collected.extend(tg_web_items)
+    collected.extend(await fetch_telegram_web_items(web_cfg, state, client=http_client, scan_ids=scans))
 
     rss_items = await fetch_rss_items(cfg.rss_feeds, state, client=http_client)
     collected.extend(rss_items)
@@ -127,87 +120,91 @@ async def _run_one_cycle(
 
     log.info("Total collected candidates: %d", len(collected))
 
+    blocked_chats: set[str] = set()
     sent_count = 0
-    dup_count = 0
-    stale_rejected = 0
-    l1_rejected = 0
-    l2_rejected = 0
+    duplicates = 0
+    rejected = 0
+    deferred = 0
+    alert_attempted = False
     stale_cutoff = datetime.now(timezone.utc) - timedelta(hours=36)
 
     for item in collected:
-        if item.published_at is not None:
-            pub = item.published_at
-            if pub.tzinfo is None:
-                pub = pub.replace(tzinfo=timezone.utc)
-            if pub < stale_cutoff:
-                stale_rejected += 1
-                _mark_rss_item_seen(item, state)
+        chat = item.telegram_target
+        msg_id = item.telegram_message_id
+        if chat in blocked_chats:
+            deferred += 1
+            continue
+
+        pub = item.published_at
+        if pub is not None and pub.tzinfo is None:
+            pub = pub.replace(tzinfo=timezone.utc)
+
+        canonical_hash = compute_canonical_hash(item.url, text=item.text)
+        normalized = normalize_for_dedup(item.text)
+        # Match short text only when an external task ID is unavailable.
+        text_hash = compute_text_hash(item.text) if len(normalized) >= (120 if canonical_hash else 25) else None
+        rejection_hash = hashlib.sha256(f"l2-rejected:{item.text}".encode()).hexdigest()
+        if pub is None or pub < stale_cutoff:
+            rejected += 1
+        elif any(key and state.is_hash_seen(key) for key in (text_hash, canonical_hash, rejection_hash)):
+            duplicates += 1
+        elif (
+            not check_level1(item.text, cfg.filters, item.url).passed
+            or (
+                chat is not None
+                and cfg.telegram.require_hiring_intent
+                and not (canonical_hash or has_hiring_intent(item.text))
+            )
+            or (
+                item.item_id.startswith(("reddit:", "github:", "hn:"))
+                and not (item.item_id.startswith("reddit:r/Jobs4Bitcoins|") or mentions_crypto_payment(item.text))
+            )
+        ):
+            rejected += 1
+        else:
+            l2 = await check_level2_gemini(item.text, cfg.llm, env.gemini_api_key, client=http_client, state=state)
+            finalized = False
+            if l2.used_llm:
+                if not l2.is_order:
+                    state.mark_hash_seen(rejection_hash)
+                    rejected += 1
+                    finalized = True
+                elif await notifier.send_order(
+                    item, summary=l2.summary, budget=l2.budget or extract_budget(item.text),
+                    fit_level=l2.fit_level, fit_reason=l2.fit_reason, reply_draft=l2.reply_draft,
+                    used_llm=True, llm_enabled=cfg.llm.enabled, tz_offset_hours=tz_offset_hours,
+                ):
+                    sent_count += 1
+                    for digest in (text_hash, canonical_hash):
+                        if digest:
+                            state.mark_hash_seen(digest)
+                    finalized = True
+            elif cfg.llm.enabled and not alert_attempted:
+                alert_attempted = True
+                await notifier.send_critical_alert(
+                    "gemini_unavailable",
+                    "Gemini временно недоступен. Непроверенные заявки отложены. "
+                    "Бот повторит проверку доступных заявок после восстановления.",
+                    state,
+                )
+
+            if not finalized:
+                deferred += 1
+                if chat is not None and msg_id is not None:
+                    blocked_chats.add(chat)
+                    state.set_telegram_last_id(chat, msg_id - 1)
                 continue
 
-        text_hash = compute_text_hash(item.text)
-        canonical_hash = compute_canonical_hash(item.url, text=item.text)
-        if state.is_hash_seen(text_hash) or (
-            canonical_hash is not None and state.is_hash_seen(canonical_hash)
-        ):
-            dup_count += 1
-            _mark_rss_item_seen(item, state)
-            continue
+        _mark_rss_item_seen(item, state)
+        if chat is not None and msg_id is not None:
+            state.set_telegram_last_id(chat, msg_id)
 
-        l1 = check_level1(item.text, cfg.filters)
-        if not l1.passed:
-            l1_rejected += 1
-            _mark_rss_item_seen(item, state)
-            continue
+    for chat, scan_id in scans.items():
+        if chat not in blocked_chats:
+            state.set_telegram_last_id(chat, scan_id)
 
-        l2 = await check_level2_gemini(
-            item.text,
-            cfg.llm,
-            env.gemini_api_key,
-            client=http_client,
-        )
-        if not l2.is_order:
-            l2_rejected += 1
-            preview = " ".join(item.text.split())[:90]
-            log.info(
-                "L2 rejected [%s] (%s): %s",
-                item.source_title,
-                l2.reason or "no_reason",
-                preview,
-            )
-            _mark_rss_item_seen(item, state)
-            continue
-
-        budget = l2.budget or extract_budget(item.text)
-        delivered = await notifier.send_order(
-            item,
-            summary=l2.summary,
-            budget=budget,
-            fit_level=l2.fit_level,
-            fit_reason=l2.fit_reason,
-            reply_draft=l2.reply_draft,
-            used_llm=l2.used_llm,
-            llm_enabled=cfg.llm.enabled,
-            tz_offset_hours=tz_offset_hours,
-        )
-        if delivered:
-            sent_count += 1
-            state.mark_hash_seen(text_hash)
-            if canonical_hash is not None:
-                state.mark_hash_seen(canonical_hash)
-            _mark_rss_item_seen(item, state)
-            if not dry_run:
-                await asyncio.sleep(0.35)
-
-    log.info(
-        "Run summary: collected=%d sent=%d duplicates=%d stale=%d l1_rejected=%d l2_rejected=%d dry_run=%s",
-        len(collected),
-        sent_count,
-        dup_count,
-        stale_rejected,
-        l1_rejected,
-        l2_rejected,
-        dry_run,
-    )
+    log.info("Cycle summary: collected=%d sent=%d duplicates=%d rejected=%d deferred=%d dry_run=%s",
+             len(collected), sent_count, duplicates, rejected, deferred, dry_run)
 
 
 async def run_monitor(args: argparse.Namespace) -> int:
@@ -216,6 +213,12 @@ async def run_monitor(args: argparse.Namespace) -> int:
 
     state = StateStore(args.state)
     gh_sync: GitHubStateSync | None = None
+    if not args.no_remote_state and env.github_repository and not env.github_token:
+        log.error("GITHUB_TOKEN is required to restore the configured remote state.")
+        return 1
+    if not args.dry_run and not env.has_bot_credentials:
+        log.error("BOT_TOKEN and TARGET_CHAT_ID are required for delivery.")
+        return 1
     if not args.no_remote_state and env.has_github_credentials:
         assert env.github_repository is not None
         assert env.github_token is not None
@@ -226,6 +229,7 @@ async def run_monitor(args: argparse.Namespace) -> int:
         target_chat_id=env.target_chat_id,
         max_text_length=cfg.notifier.max_text_length,
         dry_run=args.dry_run,
+        show_dry_run_cards=os.getenv("GITHUB_ACTIONS") != "true",
     )
     http_client = httpx.AsyncClient(
         timeout=httpx.Timeout(20.0),
@@ -260,7 +264,7 @@ async def run_monitor(args: argparse.Namespace) -> int:
     try:
         # 1. Restore state (fail-closed if GitHub Release restore fails)
         if gh_sync is not None:
-            await gh_sync.restore()
+            await gh_sync.restore(write_local=not args.dry_run)
         else:
             state.load()
 
@@ -269,19 +273,17 @@ async def run_monitor(args: argparse.Namespace) -> int:
             if shift_seconds > 0:
                 log.info("=== Shift cycle #%d ===", cycle_num)
 
+            cycle_started = time.monotonic()
             try:
-                await _run_one_cycle(
-                    cfg,
-                    env,
-                    state,
-                    notifier,
-                    http_client,
-                    tg_collector,
-                    dry_run=args.dry_run,
-                    tz_offset_hours=args.tz_offset,
-                )
+                async with asyncio.timeout(max(0, deadline - cycle_started) if deadline else None):
+                    await _run_one_cycle(
+                        cfg, env, state, notifier, http_client, tg_collector,
+                        dry_run=args.dry_run, tz_offset_hours=args.tz_offset,
+                    )
+            except TimeoutError:
+                log.info("Shift deadline reached; saving completed work.")
             except Exception as exc:
-                log.exception("Unexpected error in cycle #%d: %s", cycle_num, exc)
+                log.error("Unexpected error in cycle #%d (%s).", cycle_num, type(exc).__name__)
                 if shift_seconds <= 0:
                     return 1
 
@@ -293,9 +295,9 @@ async def run_monitor(args: argparse.Namespace) -> int:
                     try:
                         await gh_sync.publish()
                     except StateError as exc:
-                        if shift_seconds <= 0:
-                            raise
-                        log.warning("Remote state publish deferred: %s", exc)
+                        log.warning("State publish failed; pausing before retry: %s", exc)
+                        await asyncio.sleep(10)
+                        await gh_sync.publish()
 
             if shift_seconds <= 0 or args.dry_run or stop_requested:
                 break
@@ -311,7 +313,7 @@ async def run_monitor(args: argparse.Namespace) -> int:
                 night_interval_sec=args.night_interval,
                 tz_offset_hours=args.tz_offset,
             )
-            sleep_for = min(pause, max(1.0, remaining))
+            sleep_for = min(max(5.0, pause - (time.monotonic() - cycle_started)), remaining)
             log.info("Sleeping %d sec before next cycle...", int(sleep_for))
             slept = 0.0
             while slept < sleep_for and not stop_requested:

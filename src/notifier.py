@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 import html
 import logging
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -134,11 +135,11 @@ def format_order_html(
 
     # Line 1: Verdict / AI-fallback + Budget
     emoji = _FIT_EMOJI.get((fit_level or "").strip().lower())
-    budget_clean = budget.strip() if budget and budget.strip() else None
+    budget_clean = truncate_text(budget, 80) if budget else None
     line1_parts: list[str] = []
     if emoji:
         if fit_reason and fit_reason.strip():
-            line1_parts.append(f"{emoji} {html.escape(fit_reason.strip(), quote=False)}")
+            line1_parts.append(f"{emoji} {html.escape(truncate_text(fit_reason, 120), quote=False)}")
         else:
             line1_parts.append(emoji)
     elif ai_fallback:
@@ -151,15 +152,15 @@ def format_order_html(
 
     # Line 2: Language badge (if English) + Source + Freshness
     lang_prefix = "🇬🇧 EN · " if is_english_order(item.text) else ""
-    source_line = f"<b>📌 {lang_prefix}{html.escape(item.source_title, quote=False)}</b>"
+    source_line = f"<b>📌 {lang_prefix}{html.escape(truncate_text(item.source_title, 120), quote=False)}</b>"
     freshness, _ = format_freshness(item.published_at, now_utc=now_utc)
     if freshness:
-        source_line += f" · {freshness}"
+        source_line += f" · {html.escape(freshness, quote=False)}"
     header_lines.append(source_line)
 
     # Line 3: AI Breakdown
     if summary and summary.strip():
-        header_lines.append(f"<b>🤖 Разбор:</b> {html.escape(summary.strip(), quote=False)}")
+        header_lines.append(f"<b>🤖 Разбор:</b> {html.escape(truncate_text(summary, 240), quote=False)}")
 
     header = "\n".join(header_lines)
 
@@ -185,8 +186,13 @@ def build_reply_markup(
 ) -> dict[str, Any] | None:
     """Build inline keyboard with Open Order URL button and optional Copy Reply button."""
     rows: list[list[dict[str, Any]]] = []
-    if item.url and item.url.startswith(("http://", "https://")):
-        rows.append([{"text": "🔗 Открыть заказ", "url": item.url}])
+    if item.url and len(item.url) <= 2048:
+        try:
+            url = urlsplit(item.url)
+            if url.scheme in {"http", "https"} and url.hostname and not url.username:
+                rows.append([{"text": "🔗 Открыть заказ", "url": item.url}])
+        except ValueError:
+            pass
     if reply_draft and reply_draft.strip():
         copy_payload = truncate_text(reply_draft.strip(), TELEGRAM_COPY_TEXT_MAX)
         if copy_payload:
@@ -243,12 +249,14 @@ class TelegramNotifier:
         target_chat_id: str | None,
         max_text_length: int = 700,
         dry_run: bool = False,
+        show_dry_run_cards: bool = True,
         client: httpx.AsyncClient | None = None,
     ) -> None:
         self.bot_token = bot_token
         self.target_chat_id = target_chat_id
         self.max_text_length = max_text_length
         self.dry_run = dry_run
+        self.show_dry_run_cards = show_dry_run_cards
         self._client = client
         self._owns_client = client is None
 
@@ -287,30 +295,32 @@ class TelegramNotifier:
         client = await self._http()
         for attempt in range(2):
             try:
-                resp = await client.post(url, json=payload)
+                resp = await client.post(url, json=payload, follow_redirects=False)
             except httpx.HTTPError as exc:
                 log.error("Telegram Bot API network error: %s", type(exc).__name__)
                 return False
 
             if resp.status_code == 200:
-                return True
+                try:
+                    if resp.json().get("ok") is True:
+                        return True
+                except (ValueError, AttributeError):
+                    pass
+                log.error("Telegram Bot API did not confirm delivery.")
+                return False
 
             if resp.status_code == 429 and attempt == 0:
                 retry_after = 5
                 try:
                     retry_after = int(resp.json().get("parameters", {}).get("retry_after", 5))
-                except Exception:
+                except (ValueError, TypeError, AttributeError):
                     pass
-                if retry_after <= 30:
+                if 0 < retry_after <= 30:
                     log.warning("Telegram Bot API rate limit; sleeping %ds.", retry_after)
                     await asyncio.sleep(retry_after + 1)
                     continue
 
-            log.error(
-                "Telegram Bot API error HTTP %d: %s",
-                resp.status_code,
-                resp.text[:300],
-            )
+            log.error("Telegram Bot API error HTTP %d.", resp.status_code)
             return False
 
         return False
@@ -338,6 +348,8 @@ class TelegramNotifier:
         )
 
         if self.dry_run:
+            if not self.show_dry_run_cards:
+                return True
             print(
                 format_order_console(
                     item,
@@ -380,7 +392,9 @@ class TelegramNotifier:
             return False
 
         if self.dry_run:
-            print(f"[DRY-RUN CRITICAL ALERT] ({alert_key}): {message}")
+            if self.show_dry_run_cards:
+                print(f"[DRY-RUN CRITICAL ALERT] ({alert_key}): {message}")
+            state.record_critical_alert(alert_key)
             return True
 
         html_text = (

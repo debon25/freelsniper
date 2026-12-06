@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from html import unescape
 from html.parser import HTMLParser
 import logging
+import time
 import re
 
 import feedparser
@@ -164,10 +165,14 @@ async def fetch_rss_items(
     all_items: list[OrderItem] = []
     try:
         for feed in enabled_feeds:
+            if state.backoff_until(f"rss:{feed.url}") > time.time():
+                continue
             try:
                 resp = await http.get(feed.url)
                 if resp.status_code != 200:
-                    log.warning("RSS feed '%s' returned HTTP %d; skipping.", feed.name, resp.status_code)
+                    if resp.status_code in {403, 429}:
+                        state.set_backoff(f"rss:{feed.url}", time.time() + 3600)
+                    log.warning("RSS feed '%s' HTTP %d.", feed.name, resp.status_code)
                     continue
                 feed_prefix = f"{feed.url.strip()}|"
                 is_cold_start = not any(k.startswith(feed_prefix) for k in state.rss_seen)

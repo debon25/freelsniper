@@ -27,6 +27,8 @@ class OrderItem:
     author_username: str | None = None
     published_at: datetime | None = None
     title: str | None = None
+    telegram_target: str | None = None
+    telegram_message_id: int | None = None
 
 
 @dataclass
@@ -43,6 +45,7 @@ class TelegramConfig:
     initial_fetch_limit: int = 15
     initial_max_age_hours: int = 24
     max_messages_per_chat: int = 100
+    require_hiring_intent: bool = True
 
 
 @dataclass
@@ -67,6 +70,7 @@ class LlmConfig:
     model: str = "gemini-3.5-flash-lite"
     timeout_sec: float = 15.0
     prompt: str = ""
+    fallback_models: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -174,6 +178,7 @@ def load_config(path: str | Path = "config.json") -> AppConfig:
         initial_fetch_limit=max(1, int(tg_raw.get("initial_fetch_limit", 15))),
         initial_max_age_hours=max(1, int(tg_raw.get("initial_max_age_hours", 24))),
         max_messages_per_chat=max(1, int(tg_raw.get("max_messages_per_chat", 100))),
+        require_hiring_intent=bool(tg_raw.get("require_hiring_intent", True)),
     )
 
     rss_raw = raw.get("rss_feeds") or []
@@ -207,7 +212,8 @@ def load_config(path: str | Path = "config.json") -> AppConfig:
         raise ConfigError("'llm' must be an object.")
     llm_cfg = LlmConfig(
         enabled=bool(llm_raw.get("enabled", False)),
-        model=str(llm_raw.get("model") or "gemini-2.5-flash-lite").strip(),
+        model=str(llm_raw.get("model") or LlmConfig.model).strip(),
+        fallback_models=_as_str_list(llm_raw.get("fallback_models"), "llm.fallback_models"),
         timeout_sec=max(1.0, float(llm_raw.get("timeout_sec", 15))),
         prompt=str(llm_raw.get("prompt") or ""),
     )

@@ -5,6 +5,7 @@ import asyncio
 from datetime import datetime, timezone
 import logging
 import re
+import time
 
 import httpx
 
@@ -18,10 +19,8 @@ REDDIT_SUBREDDITS: tuple[str, ...] = (
     "slavelabour",
     "DoneDirtCheap",
     "Jobs4Bitcoins",
-    "Jobs4Crypto",
     "PythonJobs",
     "remotepython",
-    "hiring",
 )
 
 _NO_TAG_REQUIRED_SUBS = frozenset({"pythonjobs", "remotepython"})
@@ -79,8 +78,10 @@ def parse_reddit_posts(
         if created_utc is not None:
             try:
                 published_at = datetime.fromtimestamp(float(created_utc), tz=timezone.utc)
-            except (TypeError, ValueError, OverflowError):
+            except (TypeError, ValueError, OverflowError, OSError):
                 published_at = None
+        if published_at is None:
+            continue
 
         items.append(
             OrderItem(
@@ -113,13 +114,20 @@ async def fetch_reddit_items(
     all_items: list[OrderItem] = []
     try:
         for idx, sub in enumerate(subreddits):
+            key = f"reddit:{sub.casefold()}"
+            if state.backoff_until(key) > time.time():
+                continue
+            if idx > 0:
+                await asyncio.sleep(0.5)
             try:
                 resp = await http.get(
                     ARCTIC_SHIFT_URL,
-                    params={"subreddit": sub, "limit": 20, "sort": "desc"},
+                    params={"subreddit": sub, "limit": 50, "sort": "desc", "after": "36h"},
                 )
                 if resp.status_code != 200:
-                    log.warning("Reddit r/%s returned HTTP %d; skipping.", sub, resp.status_code)
+                    if resp.status_code in {404, 422, 429, 503}:
+                        state.set_backoff(key, time.time() + 1800)
+                    log.warning("Arctic Shift r/%s HTTP %d.", sub, resp.status_code)
                     continue
                 payload = resp.json()
                 posts = payload.get("data") if isinstance(payload, dict) else []
@@ -129,11 +137,9 @@ async def fetch_reddit_items(
                 if items:
                     log.info("Reddit r/%s: %d new hiring/task post(s).", sub, len(items))
                 all_items.extend(items)
-            except Exception as exc:
-                log.warning("Failed to fetch Reddit r/%s: %s", sub, exc)
+            except (httpx.HTTPError, ValueError) as exc:
+                log.warning("Failed to fetch Reddit r/%s (%s).", sub, type(exc).__name__)
 
-            if idx < len(subreddits) - 1:
-                await asyncio.sleep(0.5)
     finally:
         if owns_client:
             await http.aclose()

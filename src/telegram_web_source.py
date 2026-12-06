@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+from html import unescape
 import logging
 import re
+import time
 
 import httpx
 
 from .config import OrderItem, TelegramConfig
+from .filters import extract_canonical_order_key, extract_contact_username
 from .rss_source import html_to_text
 from .state import StateStore
 
@@ -19,6 +22,7 @@ _TEXT_DIV_RE = re.compile(
     r'<div class="tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>',
     flags=re.DOTALL,
 )
+_HREF_RE = re.compile(r'<a\b[^>]*\bhref="([^"]+)"', re.IGNORECASE)
 _TIME_RE = re.compile(r'<time[^>]+datetime="([^"]+)"')
 
 
@@ -35,84 +39,72 @@ def parse_telegram_web_html(
     if len(blocks) <= 1:
         return [], last_id
 
-    parsed_posts: list[tuple[int, str, datetime | None]] = []
+    parsed_posts: dict[int, OrderItem] = {}
+    seen_id = last_id
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=initial_max_age_hours)
     for block in blocks[1:]:
         id_match = _POST_ID_RE.search(block)
-        if not id_match:
+        if not id_match or id_match.group(1).casefold() != username.casefold():
             continue
         msg_id = int(id_match.group(2))
-
+        seen_id = max(seen_id or 0, msg_id)
+        if last_id is not None and msg_id <= last_id:
+            continue
         text_match = _TEXT_DIV_RE.search(block)
         if not text_match:
             continue
-        text = html_to_text(text_match.group(1))
+        raw_text = text_match.group(1)
+        text = html_to_text(raw_text)
         if not text:
             continue
 
-        published_at: datetime | None = None
+        published_at = None
         time_match = _TIME_RE.search(block)
         if time_match:
             try:
-                published_at = datetime.fromisoformat(
-                    time_match.group(1).replace("Z", "+00:00")
-                ).astimezone(timezone.utc)
+                date = datetime.fromisoformat(time_match.group(1).replace("Z", "+00:00"))
+                if date.tzinfo is not None:
+                    published_at = date.astimezone(timezone.utc)
             except ValueError:
-                published_at = None
+                pass
+        if last_id is None and (published_at is None or published_at < cutoff):
+            continue
 
-        parsed_posts.append((msg_id, text, published_at))
+        url = f"https://t.me/{username}/{msg_id}"
+        for href in _HREF_RE.findall(raw_text):
+            link = unescape(href)
+            if link.startswith(("https://", "http://")) and extract_canonical_order_key(link):
+                url = link
+                break
+        parsed_posts[msg_id] = OrderItem(
+            source_type="telegram",
+            source_title=title,
+            item_id=f"@{username}:{msg_id}",
+            text=text,
+            url=url,
+            author_username=extract_contact_username(text, exclude_username=username),
+            published_at=published_at,
+            telegram_target=username.lower(),
+            telegram_message_id=msg_id,
+        )
 
-    if not parsed_posts:
-        return [], last_id
-
-    parsed_posts.sort(key=lambda p: p[0])
-    max_seen_id = max(p[0] for p in parsed_posts)
-    new_last_id = max(last_id or 0, max_seen_id)
-
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=initial_max_age_hours)
-    items: list[OrderItem] = []
-
-    if last_id is None:
-        # Cold start: only last N posts not older than initial_max_age_hours
-        candidates = parsed_posts[-initial_fetch_limit:]
-        for msg_id, text, published_at in candidates:
-            if published_at is not None and published_at < cutoff:
-                continue
-            items.append(
-                OrderItem(
-                    source_type="telegram",
-                    source_title=title,
-                    item_id=f"@{username}:{msg_id}",
-                    text=text,
-                    url=f"https://t.me/{username}/{msg_id}",
-                    published_at=published_at,
-                )
-            )
-    else:
-        for msg_id, text, published_at in parsed_posts:
-            if msg_id <= last_id:
-                continue
-            items.append(
-                OrderItem(
-                    source_type="telegram",
-                    source_title=title,
-                    item_id=f"@{username}:{msg_id}",
-                    text=text,
-                    url=f"https://t.me/{username}/{msg_id}",
-                    published_at=published_at,
-                )
-            )
-
-    return items, new_last_id
+    items = [parsed_posts[msg_id] for msg_id in sorted(parsed_posts)]
+    return (items[-initial_fetch_limit:] if last_id is None else items), seen_id
 
 
 async def fetch_telegram_web_items(
     tg_cfg: TelegramConfig,
     state: StateStore,
     client: httpx.AsyncClient | None = None,
+    scan_ids: dict[str, int] | None = None,
 ) -> list[OrderItem]:
     """Fetch public Telegram channels via https://t.me/s/<username>."""
-    enabled_chats = [c for c in tg_cfg.chats if c.enabled and c.target.startswith("@")]
-    if not enabled_chats:
+    enabled_chats = [
+        c for c in tg_cfg.chats if c.enabled
+        and re.fullmatch(r"@?[A-Za-z][A-Za-z0-9_]{3,31}", c.target)
+        and not c.target.lower().endswith("bot")
+    ]
+    if not enabled_chats or state.backoff_until("telegram:web") > time.time():
         return []
 
     owns_client = client is None
@@ -129,24 +121,57 @@ async def fetch_telegram_web_items(
             if not username:
                 continue
             try:
-                resp = await http.get(f"https://t.me/s/{username}")
-                if resp.status_code != 200:
-                    log.debug("t.me/s/%s returned HTTP %d; skipping.", username, resp.status_code)
-                    continue
                 last_id = state.get_telegram_last_id(chat.target)
-                items, new_last_id = parse_telegram_web_html(
-                    resp.text,
-                    username=username,
-                    title=chat.title or chat.target,
-                    last_id=last_id,
-                    initial_fetch_limit=tg_cfg.initial_fetch_limit,
-                    initial_max_age_hours=tg_cfg.initial_max_age_hours,
-                )
-                if new_last_id is not None:
-                    state.set_telegram_last_id(chat.target, new_last_id)
-                if items:
-                    log.info("Telegram web '@%s': %d new post(s).", username, len(items))
-                    all_items.extend(items)
+                pages: dict[int, OrderItem] = {}
+                high_water = last_id
+                before = None
+                complete = False
+                cutoff = datetime.now(timezone.utc) - timedelta(hours=36)
+                for _ in range(10):
+                    resp = await http.get(
+                        f"https://t.me/s/{username}",
+                        params={"before": before} if before else None,
+                    )
+                    if resp.status_code == 429:
+                        hint = resp.headers.get("Retry-After", "")
+                        delay = max(60, int(hint)) if re.fullmatch(r"[0-9]{1,6}", hint) else 300
+                        state.set_backoff("telegram:web", time.time() + delay)
+                        log.warning("t.me public preview rate limit; waiting %ds.", delay)
+                        return all_items
+                    if resp.status_code != 200:
+                        log.warning("t.me/s/%s HTTP %d.", username, resp.status_code)
+                        break
+                    ids = [
+                        int(msg_id) for name, msg_id in _POST_ID_RE.findall(resp.text)
+                        if name.casefold() == username.casefold()
+                    ]
+                    items, newest = parse_telegram_web_html(
+                        resp.text, username, chat.title or chat.target, last_id,
+                        tg_cfg.initial_fetch_limit, tg_cfg.initial_max_age_hours,
+                    )
+                    for item in items:
+                        if item.telegram_message_id is not None:
+                            pages[item.telegram_message_id] = item
+                    if newest is not None:
+                        high_water = max(high_water or 0, newest)
+                    if (
+                        last_id is None
+                        or not ids
+                        or min(ids) <= last_id + 1
+                        or any(item.published_at and item.published_at < cutoff for item in items)
+                    ):
+                        complete = True
+                        break
+                    if before is not None and min(ids) >= before:
+                        break
+                    before = min(ids)
+
+                if complete and high_water is not None:
+                    if scan_ids is not None:
+                        scan_ids[username.lower()] = high_water
+                    all_items.extend(pages[msg_id] for msg_id in sorted(pages))
+                elif pages:
+                    log.warning("Incomplete t.me/s/%s history; leaving cursor unchanged.", username)
             except Exception as exc:
                 log.warning("Failed to fetch t.me/s/%s: %s", username, exc)
 
