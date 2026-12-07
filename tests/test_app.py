@@ -936,6 +936,15 @@ def test_chat_intent_and_url_exclusions() -> None:
     assert compute_text_hash("Новый заказ: Настроить Python") != compute_text_hash("Новый заказ: Настроить aiogram")
 
 
+def test_load_config_carries_plain_language_rules_to_filter() -> None:
+    filters = load_config().filters
+    fixed = check_level1("Нужно починить формулы и выпадающий список в Excel", filters)
+    assert fixed.passed and fixed.reason == "task_pattern"
+    assert check_level1("Доработать сайт на Tilda. Добавить фильтры в таблицу на сайте.", filters).passed
+    assert not check_level1("Нужно сделать сайт на Tilda по макету, только вёрстка", filters).passed
+    assert not check_level1("Нужно починить формулы в Excel, оплата 700 грн", filters).passed
+
+
 def test_collectors_retry_without_losing_orders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from src.config import EnvSettings
     from src.filters import Level2Result
@@ -961,7 +970,7 @@ def test_collectors_retry_without_losing_orders(tmp_path: Path, monkeypatch: pyt
     class Notifier:
         async def send_order(self, item, **kwargs):
             sends.append(item.item_id)
-            return delivery_ok
+            return delivery_ok or item.item_id == "@chat:13"
 
         async def send_critical_alert(self, key, message, store):
             if store.should_send_critical_alert(key):
@@ -972,8 +981,8 @@ def test_collectors_retry_without_losing_orders(tmp_path: Path, monkeypatch: pyt
         scan_ids["chat"] = 14
         return [
             item for item in (
-                tg_item(10, "Вчера у меня снова перестал работать дашборд"),
-                tg_item(11, "Нужен бот для заявок с базой SQLite"),
+                    tg_item(10, "Как самому починить форму заявок на сайте с дашбордом?"),
+                    tg_item(11, "Сопоставить товары в таблицах XLS по фотографиям"),
                 tg_item(13, "Ищу разработчика парсера цен на Playwright"),
             ) if item.telegram_message_id > (store.get_telegram_last_id("chat") or 0)
         ]
@@ -1014,12 +1023,15 @@ def test_collectors_retry_without_losing_orders(tmp_path: Path, monkeypatch: pyt
             assert all("дашборд" not in text for text in requests)
             online = True
             await _run_one_cycle(cfg, env, state, Notifier(), client, None, dry_run=True)
-            assert sends == ["@chat:11", "feed|19"]
+            assert sends == ["@chat:11", "@chat:13", "feed|19"]
             assert state.get_telegram_last_id("chat") == 10
             assert not state.is_rss_seen("feed", "19")
+            state.save()
+            state = StateStore(state.path)
+            state.load()
             delivery_ok = True
             await _run_one_cycle(cfg, env, state, Notifier(), client, None, dry_run=True)
-            assert sends[-3:] == ["@chat:11", "@chat:13", "feed|19"]
+            assert sends[3:] == ["@chat:11", "feed|19"]
             assert state.get_telegram_last_id("chat") == 14
             assert state.is_rss_seen("feed", "19")
 

@@ -162,10 +162,10 @@
     "note": "Неоплачиваемое тестовое задание"
   },
   {
-    "id": "short_spam",
+    "id": "short_ambiguous_request",
     "text": "Нужен бот, пишите в лс",
-    "expected_pass": false,
-    "note": "Короткий спам меньше min_text_length (25 символов)"
+    "expected_pass": true,
+    "note": "Короткий запрос с намерением нанять. Наличие задачи проверяет L2."
   },
   {
     "id": "false_positive_rabota_vs_bot",

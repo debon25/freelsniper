@@ -62,6 +62,8 @@ class FilterConfig:
     include_regex: list[str] = field(default_factory=list)
     exclude_keywords: list[str] = field(default_factory=list)
     exclude_regex: list[str] = field(default_factory=list)
+    task_patterns: list[str] = field(default_factory=list)
+    website_platform_exclude_keywords: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -205,6 +207,10 @@ def load_config(path: str | Path = "config.json") -> AppConfig:
         include_regex=_as_str_list(flt_raw.get("include_regex"), "filters.include_regex"),
         exclude_keywords=_as_str_list(flt_raw.get("exclude_keywords"), "filters.exclude_keywords"),
         exclude_regex=_as_str_list(flt_raw.get("exclude_regex"), "filters.exclude_regex"),
+        task_patterns=_as_str_list(flt_raw.get("task_patterns"), "filters.task_patterns"),
+        website_platform_exclude_keywords=_as_str_list(
+            flt_raw.get("website_platform_exclude_keywords"), "filters.website_platform_exclude_keywords",
+        ),
     )
 
     llm_raw = raw.get("llm") or {}
