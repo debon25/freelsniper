@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections import Counter
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -21,6 +22,8 @@ from .filters import (
     compute_canonical_hash,
     compute_text_hash,
     extract_budget,
+    extract_canonical_order_key,
+    has_business_pain_intent,
     has_hiring_intent,
     mentions_crypto_payment,
     normalize_for_dedup,
@@ -121,6 +124,7 @@ async def _run_one_cycle(
     log.info("Total collected candidates: %d", len(collected))
 
     blocked_chats: set[str] = set()
+    decisions: Counter[tuple[str, str]] = Counter()
     sent_count = 0
     duplicates = 0
     rejected = 0
@@ -131,51 +135,73 @@ async def _run_one_cycle(
     for item in collected:
         chat = item.telegram_target
         msg_id = item.telegram_message_id
-        if chat in blocked_chats:
-            deferred += 1
-            continue
-
         pub = item.published_at
         if pub is not None and pub.tzinfo is None:
             pub = pub.replace(tzinfo=timezone.utc)
 
         canonical_hash = compute_canonical_hash(item.url, text=item.text)
         normalized = normalize_for_dedup(item.text)
-        # Match short text only when an external task ID is unavailable.
-        text_hash = compute_text_hash(item.text) if len(normalized) >= (120 if canonical_hash else 25) else None
-        rejection_hash = hashlib.sha256(f"l2-rejected:{item.text}".encode()).hexdigest()
-        if pub is None or pub < stale_cutoff:
+        # An explicit order ID takes precedence over reusable descriptions.
+        text_hash = compute_text_hash(item.text) if not canonical_hash and len(normalized) >= 25 else None
+        identity = f"telegram:{chat}:{msg_id}" if chat is not None and msg_id is not None else item.item_id
+        delivery_hash = hashlib.sha256(f"delivered:{identity}".encode()).hexdigest()
+        rejection_hash = hashlib.sha256(f"l2-rejected:{identity}:{item.text}".encode()).hexdigest()
+        if pub is None:
+            decisions[item.source_type, "missing_date"] += 1
+            deferred += 1
+            if chat is not None:
+                blocked_chats.add(chat)
+            continue
+        if pub < stale_cutoff:
+            decisions[item.source_type, "stale"] += 1
             rejected += 1
-        elif any(key and state.is_hash_seen(key) for key in (text_hash, canonical_hash, rejection_hash)):
+        elif any(key and state.is_hash_seen(key) for key in (delivery_hash, text_hash, canonical_hash, rejection_hash)):
+            decisions[item.source_type, "dedup"] += 1
             duplicates += 1
-        elif (
-            not check_level1(item.text, cfg.filters, item.url).passed
-            or (
-                chat is not None
-                and cfg.telegram.require_hiring_intent
-                and not (canonical_hash or has_hiring_intent(item.text))
-            )
-            or (
-                item.item_id.startswith(("reddit:", "github:", "hn:"))
-                and not (item.item_id.startswith("reddit:r/Jobs4Bitcoins|") or mentions_crypto_payment(item.text))
-            )
-        ):
-            rejected += 1
         else:
-            l2 = await check_level2_gemini(item.text, cfg.llm, env.gemini_api_key, client=http_client, state=state)
+            l1 = check_level1(item.text, cfg.filters, item.url)
+            l1_rejection = None
+            if not l1.passed:
+                l1_rejection = l1.reason
+            elif chat is not None and cfg.telegram.require_hiring_intent and not (
+                canonical_hash
+                or has_hiring_intent(item.text, specific_task=l1.reason == "task_pattern")
+                or has_business_pain_intent(item.text)
+            ):
+                l1_rejection = "no_hiring_intent"
+            elif item.item_id.startswith(("reddit:", "github:", "hn:")) and not (
+                item.item_id.startswith("reddit:r/Jobs4Bitcoins|") or mentions_crypto_payment(item.text)
+            ):
+                l1_rejection = "no_crypto_payment_hint"
+            if l1_rejection:
+                decisions[item.source_type, f"l1_{l1_rejection}"] += 1
+                rejected += 1
+                _mark_rss_item_seen(item, state)
+                if chat is not None and msg_id is not None and chat in scans and chat not in blocked_chats:
+                    state.set_telegram_last_id(chat, msg_id)
+                continue
+
+            l2 = await check_level2_gemini(
+                item.text, cfg.llm, env.gemini_api_key, client=http_client, state=state,
+                order_key=extract_canonical_order_key(item.url, text=item.text),
+            )
             finalized = False
             if l2.used_llm:
                 if not l2.is_order:
                     state.mark_hash_seen(rejection_hash)
+                    decisions[item.source_type, "l2_rejected"] += 1
                     rejected += 1
                     finalized = True
                 elif await notifier.send_order(
-                    item, summary=l2.summary, budget=l2.budget or extract_budget(item.text),
+                    item, summary=l2.summary,
+                    budget=l2.budget if l2.budget and l2.budget.casefold() in item.text.casefold()
+                    else extract_budget(item.text),
                     fit_level=l2.fit_level, fit_reason=l2.fit_reason, reply_draft=l2.reply_draft,
                     used_llm=True, llm_enabled=cfg.llm.enabled, tz_offset_hours=tz_offset_hours,
                 ):
                     sent_count += 1
-                    for digest in (text_hash, canonical_hash):
+                    decisions[item.source_type, "sent"] += 1
+                    for digest in (delivery_hash, text_hash, canonical_hash):
                         if digest:
                             state.mark_hash_seen(digest)
                     finalized = True
@@ -189,14 +215,16 @@ async def _run_one_cycle(
                 )
 
             if not finalized:
+                decisions[item.source_type, "delivery_deferred" if l2.used_llm else "l2_deferred"] += 1
                 deferred += 1
                 if chat is not None and msg_id is not None:
+                    if chat in scans and chat not in blocked_chats:
+                        state.set_telegram_last_id(chat, msg_id - 1)
                     blocked_chats.add(chat)
-                    state.set_telegram_last_id(chat, msg_id - 1)
                 continue
 
         _mark_rss_item_seen(item, state)
-        if chat is not None and msg_id is not None:
+        if chat is not None and msg_id is not None and chat in scans and chat not in blocked_chats:
             state.set_telegram_last_id(chat, msg_id)
 
     for chat, scan_id in scans.items():
@@ -205,6 +233,10 @@ async def _run_one_cycle(
 
     log.info("Cycle summary: collected=%d sent=%d duplicates=%d rejected=%d deferred=%d dry_run=%s",
              len(collected), sent_count, duplicates, rejected, deferred, dry_run)
+    if decisions:
+        log.info("Decision counts: %s", " ".join(
+            f"{source}.{stage}={count}" for (source, stage), count in sorted(decisions.items())
+        ))
 
 
 async def run_monitor(args: argparse.Namespace) -> int:

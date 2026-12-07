@@ -60,7 +60,7 @@ _BUDGET_PATTERNS: list[re.Pattern[str]] = [
         rf"(?:(?:от|до)\s+)?(?<!\d){_NUM}"
         rf"(?:\s*(?:[-–—]|до)\s*{_NUM})?"
         r"\s*(?:[кk]\b|тыс\.?)?\s*"
-        r"(?:руб(?:лей|ля|\.)?|₽|р\.?(?![а-яa-z])|\$|usdt|usd|eur|€|uah|грн\.?|долл(?:аров|\.)?)",
+        r"(?:руб(?:лей|ля|\.)?|₽|р\.?|\$|usdt|usd|eur|€|byn|uah|грн\.?|долл(?:аров|\.)?)(?![^\W\d_])",
         re.IGNORECASE | re.UNICODE,
     ),
     # e.g. "$150", "$50-100", "€200", "₽10000"
@@ -73,7 +73,7 @@ _BUDGET_PATTERNS: list[re.Pattern[str]] = [
     re.compile(
         rf"(?:бюджет|оплата|цена|вилка)\s*[:—–-]?\s*(?:от\s+|до\s+)?(?<!\d){_NUM}"
         rf"(?:\s*[-–—]\s*{_NUM})?"
-        r"(?:\s*(?:[кk]\b|тыс\.?|руб(?:лей|ля|\.)?|₽|р\.?|\$|usdt|usd|eur|€|uah|грн\.?))?",
+        r"(?:\s*(?:[кk]\b|тыс\.?|руб(?:лей|ля|\.)?|₽|р\.?|\$|usdt|usd|eur|€|byn|uah|грн\.?)(?![^\W\d_]))?",
         re.IGNORECASE | re.UNICODE,
     ),
 ]
@@ -98,19 +98,46 @@ _HIRING_INTENT_RE = re.compile(
     re.IGNORECASE,
 )
 _ADVICE_RE = re.compile(
-    r"\b(?:подскажите|посоветуйте|посоветуйте\s+сервис|как\s+(?:мне|самому|вам|подключить|настроить|сделать|написать))\b",
+    r"\b(?:подскажите|посоветуйте|как\s+(?:мне|самому|вам|подключить|настроить|сделать|написать|"
+    r"починить|исправить|перенести|объединить|сопоставить|извлечь|переименовать|сжать))\b",
     re.IGNORECASE,
 )
 _PAID_REQUEST_RE = re.compile(
     r"\b(?:бюджет|оплач(?:у|иваем)|закажу|ищу\s+(?:разработчик|исполнител)\w*|"
-    r"кто\s+(?:может\s+)?(?:сделает|сделать|напишет|написать|разработает|возьм[её]тся))\b",
+    r"кто\s+(?:может\s+)?(?:сделает|сделать|напишет|написать|разработает|возьм[её]тся|"
+    r"починит|починить|исправит|исправить|доработает|доработать|перенес[её]т|перенести))\b",
     re.IGNORECASE,
 )
 _CRYPTO_PAYMENT_RE = re.compile(r"\b(?:usdt|usdc|bitcoin|btc|eth|crypto(?:currency)?|крипт\w*)\b", re.I)
 
 
-def has_hiring_intent(text: str) -> bool:
-    return bool(_HIRING_INTENT_RE.search(text)) and (
+_PAIN_TRIGGER_RE = re.compile(
+    r"\b(?:как\s+(?:можно|бы|вы|автоматически|быстро|сделать|настроить|выгрузить|спарсить|отследить|свести)"
+    r"|чем\s+(?:вы\s+)?(?:парсите|выгружаете|отслеживаете|сводите|собираете|автоматизируете)"
+    r"|подскажите|посоветуйте|вручную|руками|задолбал\w*|достало|устал\w*"
+    r"|есть\s+ли\s+(?:способ|скрипт|бот|парсер|решение)"
+    r"|кто\s+как\s+(?:делает|выгружает|парсит|сводит|отслеживает))\b",
+    re.IGNORECASE,
+)
+_PAIN_DOMAIN_RE = re.compile(
+    r"\b(?:выгрузк\w*|отч[её]т\w*|прайс\w*|гугл\s*таблиц\w*|google\s*sheets|excel|эксел\w*"
+    r"|остатк\w*|мониторинг\w*\s+цен|цен\w*\s+конкурент\w*|парс\w*|сбор\w*\s+(?:баз|данных)"
+    r"|юнит[\s-]?экономик\w*|синхронизац\w*|автоответ\w*"
+    r"|уведомлени\w*\s+(?:в\s+тг|в\s+телеграм|о\s+заявк)"
+    r"|связк\w*\s+(?:с\s+)?(?:crm|срм|getcourse|геткурс|таблиц))\b",
+    re.IGNORECASE,
+)
+
+
+def has_business_pain_intent(text: str) -> bool:
+    """Detect business/seller pain points about manual routine that can be solved with a script/bot."""
+    if len(text.strip()) < 35:
+        return False
+    return bool(_PAIN_TRIGGER_RE.search(text) and _PAIN_DOMAIN_RE.search(text))
+
+
+def has_hiring_intent(text: str, *, specific_task: bool = False) -> bool:
+    return (specific_task or bool(_HIRING_INTENT_RE.search(text))) and (
         not _ADVICE_RE.search(text) or bool(_PAID_REQUEST_RE.search(text))
     )
 
@@ -225,9 +252,6 @@ def extract_budget(text: str) -> str | None:
 def check_level1(text: str, cfg: FilterConfig, url: str | None = None) -> Level1Result:
     """Apply fast deterministic keyword/regex filtering (Level 1)."""
     stripped = text.strip()
-    if len(stripped) < cfg.min_text_length:
-        return Level1Result(passed=False, reason="too_short")
-
     excluded_input = f"{stripped}\n{url}" if url else stripped
     lowered = stripped.lower()
     lowered_for_exclusions = excluded_input.lower()
@@ -243,6 +267,22 @@ def check_level1(text: str, cfg: FilterConfig, url: str | None = None) -> Level1
                 return Level1Result(passed=False, reason="exclude_regex", matched_rule=pattern)
         except re.error as exc:
             log.warning("Invalid exclude_regex '%s': %s", pattern, exc)
+
+    for pattern in cfg.task_patterns:
+        try:
+            if re.search(pattern, stripped, re.IGNORECASE):
+                return Level1Result(passed=True, reason="task_pattern", matched_rule=pattern)
+        except re.error as exc:
+            log.warning("Invalid task pattern '%s': %s", pattern, exc)
+
+    for kw in cfg.website_platform_exclude_keywords:
+        if kw.strip() and kw.strip().lower() in lowered_for_exclusions:
+            return Level1Result(passed=False, reason="exclude_website_platform", matched_rule=kw)
+
+    if extract_canonical_order_key(url, text=stripped) and len(normalize_for_dedup(stripped)) < cfg.min_text_length:
+        return Level1Result(passed=True, reason="linked_order")
+    if len(stripped) < cfg.min_text_length and not has_hiring_intent(stripped):
+        return Level1Result(passed=False, reason="too_short")
 
     has_include_rules = bool(cfg.include_keywords or cfg.include_regex)
     if not has_include_rules:
@@ -275,10 +315,23 @@ _GEMINI_MIN_INTERVAL_SEC = 4.2
 _last_gemini_call_ts: float = 0.0
 
 
-def _gemini_payload(text: str, llm_cfg: LlmConfig) -> dict:
+def _gemini_payload(text: str, llm_cfg: LlmConfig, order_key: str | None = None) -> dict:
     prompt = (llm_cfg.prompt or _DEFAULT_LLM_PROMPT).strip()
-    full_input = f"{prompt}\n\nСообщение:\n{text[:3000]}"
+    prompt += (
+        "\nУказывай бюджет и способ оплаты только при наличии в сообщении. "
+        "Ссылка на карточку подтверждает тип источника, но не тему, требования или оплату заказа. "
+        "Если в сообщении недостаточно данных о сути задачи, верни is_order: false. "
+        "Подходят разовые задачи по обработке файлов и таблиц, настройке обмена данными между "
+        "сервисами, переносу существующего сайта и доработке его функций: форм, фильтров, "
+        "калькуляторов, платежных уведомлений. Tilda, Wix и WordPress допустимы для таких задач. "
+        "Проверяй цель и объём работ. Чистая вёрстка, дизайн, ручной ввод данных и регулярные "
+        "обязанности сами по себе не подходят."
+    )
+    full_input = f"Сообщение:\n{text[:3000]}"
+    if order_key:
+        full_input += f"\nПлощадка и идентификатор карточки: {order_key}"
     payload = {
+        "systemInstruction": {"parts": [{"text": prompt}]},
         "contents": [{"parts": [{"text": full_input}]}],
         "generationConfig": {
             "responseMimeType": "application/json",
@@ -292,8 +345,11 @@ def _gemini_payload(text: str, llm_cfg: LlmConfig) -> dict:
 def _parse_gemini_response(resp: httpx.Response) -> Level2Result:
     body = resp.json()
     candidates = body.get("candidates") or []
-    parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
-    raw_text = parts[0].get("text", "") if parts else ""
+    candidate = candidates[0] if candidates else {}
+    if candidate.get("finishReason", "STOP") != "STOP":
+        raise ValueError("Gemini did not finish its response")
+    parts = (candidate.get("content") or {}).get("parts") or []
+    raw_text = "".join(part.get("text", "") for part in parts if not part.get("thought"))
     if not raw_text:
         raise ValueError("Empty Gemini response text")
 
@@ -393,6 +449,8 @@ async def check_level2_gemini(
     api_key: str | None,
     client: httpx.AsyncClient | None = None,
     state: StateStore | None = None,
+    *,
+    order_key: str | None = None,
 ) -> Level2Result:
     """Try configured Gemini models once each, honoring persisted provider backoff."""
     global _last_gemini_call_ts
@@ -417,7 +475,7 @@ async def check_level2_gemini(
                 response = await http.post(
                     f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                     headers={"x-goog-api-key": api_key},
-                    json=_gemini_payload(text, llm_cfg),
+                    json=_gemini_payload(text, llm_cfg, order_key),
                     timeout=llm_cfg.timeout_sec,
                     follow_redirects=False,
                 )
