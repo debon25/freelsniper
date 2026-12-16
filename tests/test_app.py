@@ -1211,6 +1211,47 @@ def test_telethon_reads_oldest_unseen_first_and_stages_cursor(tmp_path: Path) ->
     assert state.get_telegram_last_id("chat") == 10
 
 
+@pytest.mark.parametrize("fresh_available", [True, False])
+def test_telethon_skips_expired_pages_without_skipping_recent_messages(fresh_available):
+    from types import SimpleNamespace
+    from src.config import MAX_ORDER_AGE_HOURS, TelegramChatConfig, TelegramConfig
+    from src.telegram_source import _fetch_single_chat
+
+    now = datetime.now(timezone.utc)
+    old = now - timedelta(hours=MAX_ORDER_AGE_HOURS + 1)
+    state = StateStore()
+    state.set_telegram_last_id("chat", 10)
+    calls = []
+    scans = {}
+
+    def message(id, date):
+        return SimpleNamespace(id=id, date=date, raw_text="Нужен бот", sender=None)
+
+    class Client:
+        async def iter_messages(self, entity, **kwargs):
+            calls.append(kwargs)
+            if "min_id" in kwargs:
+                yield message(11, old)
+                yield message(12, old)
+            elif "offset_date" in kwargs:
+                if fresh_available:
+                    yield message(1000, now)
+                    yield message(1001, now)
+            else:
+                yield message(999, old)
+
+    items = asyncio.run(_fetch_single_chat(
+        Client(), TelegramChatConfig("@chat", "Чат"), TelegramConfig(max_messages_per_chat=2),
+        state, {"chat": SimpleNamespace(username="chat")}, scans,
+    ))
+    assert calls[0] == {"min_id": 10, "limit": 2, "reverse": True}
+    assert set(calls[1]) == {"offset_date", "limit", "reverse"}
+    assert calls[1]["offset_date"] <= now - timedelta(hours=MAX_ORDER_AGE_HOURS) + timedelta(seconds=1)
+    assert [item.telegram_message_id for item in items] == ([1000, 1001] if fresh_available else [])
+    assert scans == {"chat": 1001 if fresh_available else 999}
+    assert state.get_telegram_last_id("chat") == 10
+
+
 def test_tme_web_catches_up_and_shares_canonical_cursor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from src.config import TelegramChatConfig, TelegramConfig
     from src.telegram_web_source import fetch_telegram_web_items

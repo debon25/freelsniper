@@ -11,6 +11,9 @@ from typing import Any
 from dotenv import load_dotenv
 
 
+MAX_ORDER_AGE_HOURS = 36
+
+
 class ConfigError(ValueError):
     """Raised when configuration is missing or invalid."""
 

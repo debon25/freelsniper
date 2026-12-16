@@ -31,7 +31,7 @@ from telethon.errors import (
 from telethon.sessions import StringSession
 from telethon.tl.types import User
 
-from .config import EnvSettings, OrderItem, TelegramChatConfig, TelegramConfig
+from .config import MAX_ORDER_AGE_HOURS, EnvSettings, OrderItem, TelegramChatConfig, TelegramConfig
 from .filters import extract_canonical_order_key, extract_contact_username
 from .state import StateStore
 
@@ -134,6 +134,13 @@ def _extract_author_username(msg: Any, text: str, chat_username: str | None) -> 
     return extract_contact_username(text, exclude_username=chat_username)
 
 
+def _message_date(msg: Any) -> datetime | None:
+    date = getattr(msg, "date", None)
+    if date is not None and date.tzinfo is None:
+        return date.replace(tzinfo=timezone.utc)
+    return date
+
+
 async def _fetch_single_chat(
     client: TelegramClient,
     chat_cfg: TelegramChatConfig,
@@ -153,15 +160,32 @@ async def _fetch_single_chat(
             raw_messages.append(msg)
         raw_messages.reverse()
     else:
-        async for msg in client.iter_messages(
-            entity, min_id=last_id, limit=tg_cfg.max_messages_per_chat, reverse=True,
-        ):
+        limit = tg_cfg.max_messages_per_chat
+        async for msg in client.iter_messages(entity, min_id=last_id, limit=limit, reverse=True):
             raw_messages.append(msg)
+
+        expiry = datetime.now(timezone.utc) - timedelta(hours=MAX_ORDER_AGE_HOURS)
+        if len(raw_messages) == limit and limit > 0 and all(
+            (date := _message_date(msg)) is not None and date < expiry for msg in raw_messages
+        ):
+            expired_id = int(raw_messages[-1].id)
+            # Telethon gives an ID offset precedence over a date offset.
+            # A date-only scan jumps past pages that cannot contain deliverable orders.
+            raw_messages = [
+                msg async for msg in client.iter_messages(entity, offset_date=expiry, limit=limit, reverse=True)
+                if int(msg.id) > expired_id
+            ]
+            if not raw_messages:
+                async for msg in client.iter_messages(entity, limit=1):
+                    date = _message_date(msg)
+                    if date is not None and date < expiry:
+                        expired_id = max(expired_id, int(msg.id))
+                scan_ids[cache_key] = expired_id
+                return []
 
     if not raw_messages:
         return []
     max_id = max(int(msg.id) for msg in raw_messages)
-
     cutoff = datetime.now(timezone.utc) - timedelta(hours=tg_cfg.initial_max_age_hours)
     items: list[OrderItem] = []
 
@@ -178,9 +202,7 @@ async def _fetch_single_chat(
                 continue
             text = url
 
-        msg_date: datetime | None = getattr(msg, "date", None)
-        if msg_date is not None and msg_date.tzinfo is None:
-            msg_date = msg_date.replace(tzinfo=timezone.utc)
+        msg_date = _message_date(msg)
 
         if last_id is None and msg_date is not None and msg_date < cutoff:
             continue

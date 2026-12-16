@@ -15,7 +15,7 @@ import time
 
 import httpx
 
-from .config import AppConfig, ConfigError, EnvSettings, OrderItem, TelegramChatConfig, load_config, load_env
+from .config import MAX_ORDER_AGE_HOURS, AppConfig, ConfigError, EnvSettings, OrderItem, TelegramChatConfig, load_config, load_env
 from .filters import (
     check_level1,
     check_level2_gemini,
@@ -142,7 +142,7 @@ async def _run_one_cycle(
     rejected = 0
     deferred = 0
     alert_attempted = False
-    stale_cutoff = datetime.now(timezone.utc) - timedelta(hours=36)
+    stale_cutoff = datetime.now(timezone.utc) - timedelta(hours=MAX_ORDER_AGE_HOURS)
     if pending is None:
         pending = PendingOrders()
     expired = pending.prune(stale_cutoff)
