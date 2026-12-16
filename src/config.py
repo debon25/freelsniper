@@ -36,6 +36,7 @@ class TelegramChatConfig:
     target: str
     title: str
     enabled: bool = True
+    allow_indirect: bool = False
 
 
 @dataclass
@@ -166,11 +167,15 @@ def load_config(path: str | Path = "config.json") -> AppConfig:
     for item in chats_raw:
         if not isinstance(item, dict) or not item.get("target"):
             raise ConfigError("Each entry in telegram.chats must have 'target'.")
+        allow_indirect = item.get("allow_indirect", False)
+        if type(allow_indirect) is not bool:
+            raise ConfigError("telegram.chats allow_indirect must be a boolean.")
         chats.append(
             TelegramChatConfig(
                 target=str(item["target"]).strip(),
                 title=str(item.get("title") or item["target"]).strip(),
                 enabled=bool(item.get("enabled", True)),
+                allow_indirect=allow_indirect,
             )
         )
 

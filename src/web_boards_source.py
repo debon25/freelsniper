@@ -1,6 +1,8 @@
 """HTML collectors for Workspace.ru, Kadrof.ru, and Onliner Услуги."""
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from datetime import datetime, timedelta, timezone
 import logging
 import re
@@ -28,6 +30,7 @@ GITHUB_SEARCH_URL = "https://api.github.com/search/issues"
 HN_ALGOLIA_URL = "https://hn.algolia.com/api/v1/search_by_date"
 KADROF_URL = "https://www.kadrof.ru/work"
 ONLINER_URL = "https://s.onliner.by/tasks"
+ONLINER_SECTIONS = ("developer", "software", "searchhelp", "internetother")
 
 _BROWSER_HEADERS = {
     "User-Agent": (
@@ -522,6 +525,8 @@ async def fetch_web_boards_items(
     state: StateStore,
     client: httpx.AsyncClient | None = None,
     github_token: str | None = None,
+    *,
+    on_batch: Callable[[list[OrderItem]], None] | None = None,
 ) -> list[OrderItem]:
     """Fetch open orders from Workspace.ru, Kadrof.ru, Onliner, Pchel.net, GitHub Bounties, and HN."""
     owns_client = client is None
@@ -532,6 +537,7 @@ async def fetch_web_boards_items(
     )
 
     all_items: list[OrderItem] = []
+    emit = on_batch if on_batch is not None else all_items.extend
     try:
         # 1. Workspace.ru
         for board_title, board_url in WORKSPACE_BOARDS:
@@ -547,7 +553,7 @@ async def fetch_web_boards_items(
                     state=state,
                 )
                 log.info("%s: %d new item(s).", board_title, len(ws_items))
-                all_items.extend(ws_items)
+                emit(ws_items)
             except Exception as exc:
                 log.warning("Failed to fetch/parse %s: %s: %s", board_title, type(exc).__name__, exc)
 
@@ -565,7 +571,7 @@ async def fetch_web_boards_items(
                     state=state,
                 )
                 log.info("%s: %d new item(s).", board_title, len(pc_items))
-                all_items.extend(pc_items)
+                emit(pc_items)
             except Exception as exc:
                 log.warning("Failed to fetch/parse %s: %s: %s", board_title, type(exc).__name__, exc)
 
@@ -575,29 +581,29 @@ async def fetch_web_boards_items(
             if resp.status_code == 200:
                 kd_items = parse_kadrof_html(resp.text, state=state)
                 log.info("Kadrof.ru: %d new item(s).", len(kd_items))
-                all_items.extend(kd_items)
+                emit(kd_items)
             else:
                 log.warning("Kadrof.ru returned HTTP %d; skipping.", resp.status_code)
         except Exception as exc:
             log.warning("Failed to fetch/parse Kadrof.ru: %s: %s", type(exc).__name__, exc)
 
-        # 4. Onliner Услуги
+        # 4. Onliner Услуги — public filter for development and online services.
         try:
-            resp = await http.get(ONLINER_URL)
+            resp = await http.get(ONLINER_URL, params={"sections": ONLINER_SECTIONS})
             if resp.status_code == 200:
                 on_items = parse_onliner_html(resp.text, state=state)
                 log.info("Onliner Услуги: %d new item(s).", len(on_items))
-                all_items.extend(on_items)
+                emit(on_items)
             else:
                 log.warning("Onliner Услуги returned HTTP %d; skipping.", resp.status_code)
         except Exception as exc:
             log.warning("Failed to fetch/parse Onliner Услуги: %s: %s", type(exc).__name__, exc)
 
         # 6. GitHub Open Bounties
-        all_items.extend(await _fetch_github_bounties(http, state, github_token=github_token))
+        emit(await _fetch_github_bounties(http, state, github_token=github_token))
 
         # 7. Hacker News (Seeking freelancer)
-        all_items.extend(await _fetch_hackernews_freelance(http, state))
+        emit(await _fetch_hackernews_freelance(http, state))
     finally:
         if owns_client:
             await http.aclose()

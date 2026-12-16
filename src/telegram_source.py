@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 import logging
 import random
@@ -108,9 +109,12 @@ def _extract_bot_order_url(msg: Any, text: str, bot_username: str | None) -> str
 
 
 def _build_message_url(entity: Any, message_id: int, msg: Any = None, text: str = "") -> str | None:
-    if isinstance(entity, User):
-        return _extract_bot_order_url(msg, text, getattr(entity, "username", None))
     username = getattr(entity, "username", None)
+    external_url = _extract_bot_order_url(msg, text, username)
+    if isinstance(entity, User):
+        return external_url
+    if extract_canonical_order_key(external_url):
+        return external_url
     if username:
         return f"https://t.me/{username}/{message_id}"
     entity_id = getattr(entity, "id", None)
@@ -168,8 +172,11 @@ async def _fetch_single_chat(
         if is_user_dialog and getattr(msg, "out", False):
             continue
         text = (getattr(msg, "raw_text", None) or getattr(msg, "message", None) or "").strip()
+        url = _build_message_url(entity, int(msg.id), msg=msg, text=text)
         if not text:
-            continue
+            if not url or not extract_canonical_order_key(url):
+                continue
+            text = url
 
         msg_date: datetime | None = getattr(msg, "date", None)
         if msg_date is not None and msg_date.tzinfo is None:
@@ -185,7 +192,7 @@ async def _fetch_single_chat(
                 source_title=chat_cfg.title,
                 item_id=f"{chat_cfg.target}:{msg.id}",
                 text=text,
-                url=_build_message_url(entity, int(msg.id), msg=msg, text=text),
+                url=url,
                 author_username=author_username,
                 published_at=msg_date,
                 telegram_target=cache_key,
@@ -255,7 +262,7 @@ class TelegramCollector:
             try:
                 session = StringSession(self.env.tg_string_session)
             except Exception as exc:
-                raise CriticalTelegramError(f"Invalid TG_STRING_SESSION format: {exc}") from exc
+                raise CriticalTelegramError("Invalid TG_STRING_SESSION format.") from exc
             self._client = TelegramClient(
                 session, self.env.tg_api_id, self.env.tg_api_hash, flood_sleep_threshold=0,
             )
@@ -273,7 +280,11 @@ class TelegramCollector:
 
         return self._client
 
-    async def fetch_items(self, state: StateStore, scan_ids: dict[str, int]) -> list[OrderItem]:
+    async def fetch_items(
+        self, state: StateStore, scan_ids: dict[str, int], *,
+        on_batch: Callable[[list[OrderItem], dict[str, int]], None] | None = None,
+        on_routed: Callable[[list[TelegramChatConfig]], None] | None = None,
+    ) -> list[OrderItem]:
         """Collect new messages from enabled Telegram chats passively."""
         enabled_chats = [c for c in self.tg_cfg.chats if c.enabled]
         if not enabled_chats:
@@ -300,8 +311,10 @@ class TelegramCollector:
             return []
         except (CriticalTelegramError, *_CRITICAL_AUTH_ERRORS) as exc:
             await self._reset_client()
+            if isinstance(exc, CriticalTelegramError):
+                raise
             raise CriticalTelegramError(
-                f"Критическая ошибка Telegram ({type(exc).__name__}): {exc}"
+                f"Критическая ошибка Telegram ({type(exc).__name__})."
             ) from exc
         except _TRANSIENT_NET_ERRORS as exc:
             log.warning(
@@ -321,6 +334,8 @@ class TelegramCollector:
                 unjoined_chats.append(chat_cfg)
 
         self.unjoined_chats = unjoined_chats
+        if on_routed is not None:
+            on_routed(unjoined_chats)
         log.info(
             "Telegram routing: %d joined chat(s) via Telethon, %d unjoined -> public t.me/s/ fallback.",
             len(joined_chats),
@@ -334,9 +349,14 @@ class TelegramCollector:
                 await asyncio.sleep(random.uniform(lo, hi))
 
             try:
-                all_items.extend(await _fetch_single_chat(
-                    client, chat_cfg, self.tg_cfg, state, self._entity_cache, scan_ids,
-                ))
+                chat_scans = scan_ids if on_batch is None else {}
+                items = await _fetch_single_chat(
+                    client, chat_cfg, self.tg_cfg, state, self._entity_cache, chat_scans,
+                )
+                if on_batch is None:
+                    all_items.extend(items)
+                else:
+                    on_batch(items, chat_scans)
             except _CRITICAL_AUTH_ERRORS as exc:
                 await self._reset_client()
                 raise CriticalTelegramError(

@@ -1,9 +1,9 @@
 """RSS feed collector with HTML-to-text cleanup."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from calendar import timegm
 from datetime import datetime, timedelta, timezone
-from html import unescape
 from html.parser import HTMLParser
 import logging
 import time
@@ -59,7 +59,7 @@ def html_to_text(raw_html: str) -> str:
     if not raw_html:
         return ""
     parser = _HTMLTextExtractor()
-    parser.feed(unescape(raw_html))
+    parser.feed(raw_html)
     parser.close()
     return parser.get_text()
 
@@ -143,6 +143,8 @@ async def fetch_rss_items(
     feeds: list[RssFeedConfig],
     state: StateStore,
     client: httpx.AsyncClient | None = None,
+    *,
+    on_batch: Callable[[list[OrderItem]], None] | None = None,
 ) -> list[OrderItem]:
     """Fetch all enabled RSS feeds. Logs and skips individual feed errors."""
     enabled_feeds = [f for f in feeds if f.enabled]
@@ -174,16 +176,17 @@ async def fetch_rss_items(
                         state.set_backoff(f"rss:{feed.url}", time.time() + 3600)
                     log.warning("RSS feed '%s' HTTP %d.", feed.name, resp.status_code)
                     continue
-                feed_prefix = f"{feed.url.strip()}|"
-                is_cold_start = not any(k.startswith(feed_prefix) for k in state.rss_seen)
                 feed_items = parse_rss_bytes(
                     resp.content,
                     feed,
                     state=state,
-                    max_age_hours=24 if is_cold_start else None,
+                    max_age_hours=36,
                 )
                 log.info("RSS feed '%s': %d new item(s).", feed.name, len(feed_items))
-                all_items.extend(feed_items)
+                if on_batch is None:
+                    all_items.extend(feed_items)
+                else:
+                    on_batch(feed_items)
             except Exception as exc:
                 log.warning("Failed to fetch/parse RSS feed '%s' (%s): %s", feed.name, feed.url, exc)
     finally:

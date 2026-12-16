@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from html import unescape
 import logging
@@ -10,7 +11,7 @@ import time
 
 import httpx
 
-from .config import OrderItem, TelegramConfig
+from .config import OrderItem, TelegramChatConfig, TelegramConfig
 from .filters import extract_canonical_order_key, extract_contact_username
 from .rss_source import html_to_text
 from .state import StateStore
@@ -97,6 +98,8 @@ async def fetch_telegram_web_items(
     state: StateStore,
     client: httpx.AsyncClient | None = None,
     scan_ids: dict[str, int] | None = None,
+    *,
+    on_batch: Callable[[list[OrderItem], dict[str, int]], None] | None = None,
 ) -> list[OrderItem]:
     """Fetch public Telegram channels via https://t.me/s/<username>."""
     enabled_chats = [
@@ -115,69 +118,111 @@ async def fetch_telegram_web_items(
     )
 
     all_items: list[OrderItem] = []
-    try:
-        for idx, chat in enumerate(enabled_chats):
-            username = chat.target.lstrip("@").strip()
-            if not username:
-                continue
-            try:
-                last_id = state.get_telegram_last_id(chat.target)
-                pages: dict[int, OrderItem] = {}
-                high_water = last_id
-                before = None
-                complete = False
-                cutoff = datetime.now(timezone.utc) - timedelta(hours=36)
-                for _ in range(10):
+    attempted = 0
+    with_posts = 0
+    incomplete = 0
+    chats = iter(enabled_chats)
+    pace = asyncio.Lock()
+    next_start = 0.0
+
+    async def scan_chat(chat: TelegramChatConfig) -> None:
+        nonlocal attempted, with_posts, incomplete
+        username = chat.target.lstrip("@").strip()
+        attempted += 1
+        try:
+            last_id = state.get_telegram_last_id(chat.target)
+            pages: dict[int, OrderItem] = {}
+            high_water = last_id
+            before = None
+            complete = False
+            cutoff = datetime.now(timezone.utc) - timedelta(hours=36)
+            for _ in range(10):
+                if state.backoff_until("telegram:web") > time.time():
+                    break
+                try:
                     resp = await http.get(
                         f"https://t.me/s/{username}",
                         params={"before": before} if before else None,
                     )
-                    if resp.status_code == 429:
-                        hint = resp.headers.get("Retry-After", "")
-                        delay = max(60, int(hint)) if re.fullmatch(r"[0-9]{1,6}", hint) else 300
-                        state.set_backoff("telegram:web", time.time() + delay)
-                        log.warning("t.me public preview rate limit; waiting %ds.", delay)
-                        return all_items
-                    if resp.status_code != 200:
-                        log.warning("t.me/s/%s HTTP %d.", username, resp.status_code)
-                        break
-                    ids = [
-                        int(msg_id) for name, msg_id in _POST_ID_RE.findall(resp.text)
-                        if name.casefold() == username.casefold()
-                    ]
-                    items, newest = parse_telegram_web_html(
-                        resp.text, username, chat.title or chat.target, last_id,
-                        tg_cfg.initial_fetch_limit, tg_cfg.initial_max_age_hours,
-                    )
-                    for item in items:
-                        if item.telegram_message_id is not None:
-                            pages[item.telegram_message_id] = item
-                    if newest is not None:
-                        high_water = max(high_water or 0, newest)
-                    if (
-                        last_id is None
-                        or not ids
-                        or min(ids) <= last_id + 1
-                        or any(item.published_at and item.published_at < cutoff for item in items)
-                    ):
-                        complete = True
-                        break
-                    if before is not None and min(ids) >= before:
-                        break
-                    before = min(ids)
+                except httpx.HTTPError as exc:
+                    log.warning("t.me public history request failed (%s).", type(exc).__name__)
+                    break
+                if resp.status_code == 429:
+                    hint = resp.headers.get("Retry-After", "")
+                    delay = max(60, int(hint)) if re.fullmatch(r"[0-9]{1,6}", hint) else 300
+                    state.set_backoff("telegram:web", max(
+                        state.backoff_until("telegram:web"), time.time() + delay,
+                    ))
+                    log.warning("t.me public preview rate limit; waiting %ds.", delay)
+                    break
+                if resp.status_code != 200:
+                    log.warning("t.me/s/%s HTTP %d.", username, resp.status_code)
+                    break
+                ids = [
+                    int(msg_id) for name, msg_id in _POST_ID_RE.findall(resp.text)
+                    if name.casefold() == username.casefold()
+                ]
+                if before is None and ids:
+                    with_posts += 1
+                items, newest = parse_telegram_web_html(
+                    resp.text, username, chat.title or chat.target, last_id,
+                    tg_cfg.initial_fetch_limit, tg_cfg.initial_max_age_hours,
+                )
+                for item in items:
+                    if item.telegram_message_id is not None:
+                        pages[item.telegram_message_id] = item
+                if newest is not None:
+                    high_water = max(high_water or 0, newest)
+                if (
+                    last_id is None
+                    or (ids and min(ids) <= last_id + 1)
+                    or any(item.published_at and item.published_at < cutoff for item in items)
+                ):
+                    complete = True
+                    break
+                if not ids or (before is not None and min(ids) >= before):
+                    break
+                before = min(ids)
 
-                if complete and high_water is not None:
-                    if scan_ids is not None:
-                        scan_ids[username.lower()] = high_water
-                    all_items.extend(pages[msg_id] for msg_id in sorted(pages))
-                elif pages:
-                    log.warning("Incomplete t.me/s/%s history; leaving cursor unchanged.", username)
-            except Exception as exc:
-                log.warning("Failed to fetch t.me/s/%s: %s", username, exc)
+            chat_scans: dict[str, int] = {}
+            if complete and high_water is not None:
+                chat_scans[username.lower()] = high_water
+                if scan_ids is not None:
+                    scan_ids.update(chat_scans)
+            elif pages:
+                incomplete += 1
+                log.warning("Incomplete t.me/s/%s history; leaving cursor unchanged.", username)
+            posts = [pages[msg_id] for msg_id in sorted(pages)]
+            if on_batch is None:
+                all_items.extend(posts)
+            else:
+                on_batch(posts, chat_scans)
+        except Exception as exc:
+            log.warning("Failed to fetch t.me public history (%s).", type(exc).__name__)
 
-            if idx < len(enabled_chats) - 1:
-                await asyncio.sleep(0.5)
+    async def worker() -> None:
+        nonlocal next_start
+        loop = asyncio.get_running_loop()
+        while True:
+            async with pace:
+                chat = next(chats, None)
+                if chat is None:
+                    return
+                await asyncio.sleep(max(0, next_start - loop.time()))
+                if state.backoff_until("telegram:web") > time.time():
+                    return
+                next_start = loop.time() + 0.5
+            await scan_chat(chat)
+
+    try:
+        async with asyncio.TaskGroup() as group:
+            for _ in range(min(4, len(enabled_chats))):
+                group.create_task(worker())
     finally:
+        log.info(
+            "Telegram web coverage: eligible=%d attempted=%d with_posts=%d incomplete=%d",
+            len(enabled_chats), attempted, with_posts, incomplete,
+        )
         if owns_client:
             await http.aclose()
 

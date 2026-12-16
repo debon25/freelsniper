@@ -588,16 +588,16 @@ def test_compute_sleep_seconds_day_and_night() -> None:
     from datetime import datetime, timezone
     from src.main import compute_sleep_seconds
 
-    # 14:00 UTC+3 (11:00 UTC) -> day interval 180s
-    assert compute_sleep_seconds(datetime(2026, 12, 5, 11, 0, tzinfo=timezone.utc)) == 180
-    # 01:30 UTC+3 (22:30 UTC) -> still day interval 180s
-    assert compute_sleep_seconds(datetime(2026, 12, 4, 22, 30, tzinfo=timezone.utc)) == 180
-    # 03:00 UTC+3 (00:00 UTC) -> night interval 3600s
-    assert compute_sleep_seconds(datetime(2026, 12, 5, 0, 0, tzinfo=timezone.utc)) == 3600
+    # 14:00 UTC+3 (11:00 UTC) -> day interval 30s
+    assert compute_sleep_seconds(datetime(2026, 12, 5, 11, 0, tzinfo=timezone.utc)) == 30
+    # 01:30 UTC+3 (22:30 UTC) -> still day interval 30s
+    assert compute_sleep_seconds(datetime(2026, 12, 4, 22, 30, tzinfo=timezone.utc)) == 30
+    # 03:00 UTC+3 (00:00 UTC) -> night interval 30s
+    assert compute_sleep_seconds(datetime(2026, 12, 5, 0, 0, tzinfo=timezone.utc)) == 30
     # 08:40 UTC+3 (05:40 UTC) -> capped to 20 min (1200s) until 09:00
-    assert compute_sleep_seconds(datetime(2026, 12, 5, 5, 40, tzinfo=timezone.utc)) == 1200
-    # 09:00 UTC+3 (06:00 UTC) -> day interval 180s
-    assert compute_sleep_seconds(datetime(2026, 12, 5, 6, 0, tzinfo=timezone.utc)) == 180
+    assert compute_sleep_seconds(datetime(2026, 12, 5, 5, 40, tzinfo=timezone.utc), night_interval_sec=3600) == 1200
+    # 09:00 UTC+3 (06:00 UTC) -> day interval 30s
+    assert compute_sleep_seconds(datetime(2026, 12, 5, 6, 0, tzinfo=timezone.utc)) == 30
 
 
 @pytest.mark.parametrize("bot", [
@@ -698,9 +698,9 @@ def test_gemini_day_without_retry_hint_resets_at_pacific_midnight() -> None:
     assert (category, delay) == ("rpd", 3600)
 
 
-def test_rss_cold_start_24h_and_warm_detection(tmp_path: Path) -> None:
+def test_rss_keeps_36h_window_after_start_and_restart(tmp_path: Path) -> None:
     now = datetime.now(timezone.utc)
-    recent_str = (now - timedelta(hours=2)).strftime("%a, %d %b %Y %H:%M:%S +0000")
+    recent_str = (now - timedelta(hours=30)).strftime("%a, %d %b %Y %H:%M:%S +0000")
     old_str = (now - timedelta(hours=48)).strftime("%a, %d %b %Y %H:%M:%S +0000")
     rss_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
     <rss version="2.0"><channel><title>Feed</title>
@@ -717,16 +717,15 @@ def test_rss_cold_start_24h_and_warm_detection(tmp_path: Path) -> None:
 
     async def _run() -> None:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler_rss)) as client:
-            # Cold start: old (>24h) item is filtered out and marked seen
+            # A 30-hour-old item remains eligible on cold start.
             items = await fetch_rss_items([feed], state, client=client)
             assert [i.title for i in items] == ["Fresh task"]
             assert state.is_rss_seen(feed.url, "id-old")
 
-            # Warm run: feed already has keys in state.rss_seen, so old unseen item WOULD pass
             state2 = StateStore(tmp_path / "rss_warm.json")
             state2.mark_rss_seen(feed.url, "id-already-seen")
             items_warm = await fetch_rss_items([feed], state2, client=client)
-            assert len(items_warm) == 2
+            assert [i.title for i in items_warm] == ["Fresh task"]
 
     asyncio.run(_run())
 
@@ -936,13 +935,112 @@ def test_chat_intent_and_url_exclusions() -> None:
     assert compute_text_hash("Новый заказ: Настроить Python") != compute_text_hash("Новый заказ: Настроить aiogram")
 
 
-def test_load_config_carries_plain_language_rules_to_filter() -> None:
-    filters = load_config().filters
-    fixed = check_level1("Нужно починить формулы и выпадающий список в Excel", filters)
-    assert fixed.passed and fixed.reason == "task_pattern"
-    assert check_level1("Доработать сайт на Tilda. Добавить фильтры в таблицу на сайте.", filters).passed
-    assert not check_level1("Нужно сделать сайт на Tilda по макету, только вёрстка", filters).passed
-    assert not check_level1("Нужно починить формулы в Excel, оплата 700 грн", filters).passed
+def test_short_and_link_only_orders_reach_l2() -> None:
+    cfg = load_config()
+    assert check_level1("Нужен бот для заявок", cfg.filters).passed
+    result = check_level1("", cfg.filters, "https://freelance.ru/task/view/123")
+    assert result.passed and result.reason == "linked_order"
+    assert not check_level1("", cfg.filters, "https://example.com/123").passed
+    assert not check_level1("", cfg.filters, "https://kwork.ru/projects/123").passed
+    assert check_level1(
+        "Сопоставить товары в таблицах XLS по фотографиям",
+        cfg.filters, "https://www.fl.ru/projects/123/catalog.html",
+    ).passed
+    assert not check_level1(
+        "Разработка дизайна интерьера частного дома под ключ",
+        cfg.filters, "https://www.fl.ru/projects/124/interior.html",
+    ).passed
+    assert extract_budget("Обработать 3 рубрики в каталоге") is None
+    assert extract_budget("Бюджет: 150 BYN") == "150 BYN"
+
+
+@pytest.mark.parametrize("text", [
+    "Сопоставить товары в таблицах XLS по фотографиям",
+    "Нужно починить формулы и выпадающий список в Excel",
+    "В Excel формулы перестали считать итоговую сумму",
+    "В таблице нужно исправить формулу расчёта скидки",
+    "Перенести товары из одного CSV в другой по артикулу",
+    "Объединить PDF по папкам и извлечь номера счетов",
+    "Переименовать и уменьшить 400 фото для каталога",
+    "Форма заказа WooCommerce перестала отправлять заявки на почту",
+    "Форма на сайте не отправляет письма",
+    "Доработать сайт на Tilda\nДоработать таблицу на сайте с фильтрами по категориям",
+    "Нужно исправить JS-фильтр таблицы на Tilda",
+    "Перенести сайт. Он сделан на Wix, перенос нужен на мой домен",
+    "Настроить уведомление клиенту после оплаты и напоминание при неоплате",
+    "Настроить оплату на сайте на Tilda: отправлять уведомление через RuSender",
+    "Передавать данные из формы в Telegram",
+    "Заявки из формы должны попадать в Telegram",
+    "Подключить коллтрекинг и передавать звонки в Яндекс Метрику",
+    "Пакетно расшифровать аудиофайлы в текст",
+])
+def test_plain_language_task_patterns(text: str) -> None:
+    result = check_level1(text, load_config().filters)
+    assert result.passed and result.reason == "task_pattern"
+
+
+@pytest.mark.parametrize("text", [
+    "Стильный сайт на Tilda по готовому макету, нужна чистая вёрстка",
+    "Нужно создать лендинг на Tilda и отрисовать логотип",
+    "Нужен бытовой фильтр для питьевой воды, помогите выбрать",
+    "Ищу работу: могу настроить оплату и уведомления клиентам",
+    "Нужен специалист в штат: починить формы и фильтры на сайте",
+    "Перенести товары из одного CSV в другой. Оплата 700 грн",
+    "Починить формулы в Excel, заявку подайте через Upwork",
+    "Доработать фильтр карточек на сайте Kwork",
+    "Переписать скрипт интеграции с 1С и настроить уведомления об оплате",
+])
+def test_task_patterns_respect_exclusions(text: str) -> None:
+    assert not check_level1(text, load_config().filters).passed
+
+
+def test_plain_language_task_and_advice_in_telegram() -> None:
+    from src.filters import has_hiring_intent
+
+    cfg = load_config()
+    for text, expected in (
+        ("Сопоставить товары в таблицах XLS по фото", True),
+        ("Форма заказа WooCommerce перестала отправлять заявки на почту", True),
+        ("Подскажите, кто исправит фильтр таблицы на Tilda?", True),
+        ("Подскажите, как починить фильтр таблицы на Tilda?", False),
+        ("Как самому объединить PDF и разложить по папкам?", False),
+    ):
+        l1 = check_level1(text, cfg.filters)
+        assert l1.reason == "task_pattern"
+        assert has_hiring_intent(text, specific_task=True) is expected
+
+
+def test_gemini_discards_unfinished_output_and_uses_reserve(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("src.filters._GEMINI_MIN_INTERVAL_SEC", 0)
+    cfg = LlmConfig(enabled=True, model="primary", fallback_models=["reserve"])
+    calls = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        assert "freelance.ru/task/123" in body["contents"][0]["parts"][0]["text"]
+        assert "бюджет" in body["systemInstruction"]["parts"][0]["text"]
+        assert "Tilda, Wix и WordPress допустимы" in body["systemInstruction"]["parts"][0]["text"]
+        calls.append(request.url.path)
+        first = len(calls) == 1
+        return httpx.Response(200, json={"candidates": [{
+            "finishReason": "MAX_TOKENS" if first else "STOP",
+            "content": {"parts": [
+                {"thought": True, "text": "consider the request"},
+                {"text": '{"is_order":'},
+                {"text": "true}" if first else "false}"},
+            ]},
+        }]})
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            result = await check_level2_gemini(
+                "Нужен бот для заявок", cfg, "test-key", client=client,
+                order_key="freelance.ru/task/123",
+            )
+        assert result.used_llm and not result.is_order
+
+    asyncio.run(run())
+    assert len(calls) == 2 and "/reserve:" in calls[-1]
 
 
 def test_collectors_retry_without_losing_orders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -977,7 +1075,7 @@ def test_collectors_retry_without_losing_orders(tmp_path: Path, monkeypatch: pyt
                 alerts.append(key)
                 store.record_critical_alert(key)
 
-    async def fetch_web(config, store, client, scan_ids):
+    async def fetch_web(config, store, client, scan_ids, *, on_batch):
         scan_ids["chat"] = 14
         return [
             item for item in (
@@ -987,7 +1085,7 @@ def test_collectors_retry_without_losing_orders(tmp_path: Path, monkeypatch: pyt
             ) if item.telegram_message_id > (store.get_telegram_last_id("chat") or 0)
         ]
 
-    async def fetch_rss(feeds, store, client):
+    async def fetch_rss(feeds, store, client, *, on_batch):
         if store.is_rss_seen("feed", "19"):
             return []
         return [OrderItem("rss", "Тест", "feed|19", "Сделать бота для сбора заявок в Telegram", published_at=pub)]
@@ -1023,7 +1121,7 @@ def test_collectors_retry_without_losing_orders(tmp_path: Path, monkeypatch: pyt
             assert all("дашборд" not in text for text in requests)
             online = True
             await _run_one_cycle(cfg, env, state, Notifier(), client, None, dry_run=True)
-            assert sends == ["@chat:11", "@chat:13", "feed|19"]
+            assert sorted(sends) == ["@chat:11", "@chat:13", "feed|19"]
             assert state.get_telegram_last_id("chat") == 10
             assert not state.is_rss_seen("feed", "19")
             state.save()
@@ -1031,11 +1129,60 @@ def test_collectors_retry_without_losing_orders(tmp_path: Path, monkeypatch: pyt
             state.load()
             delivery_ok = True
             await _run_one_cycle(cfg, env, state, Notifier(), client, None, dry_run=True)
-            assert sends[3:] == ["@chat:11", "feed|19"]
+            assert sorted(sends[3:]) == ["@chat:11", "feed|19"]
             assert state.get_telegram_last_id("chat") == 14
             assert state.is_rss_seen("feed", "19")
 
     asyncio.run(run())
+
+
+def test_distinct_catalog_orders_with_same_text_get_independent_decisions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.config import EnvSettings
+    from src.filters import Level2Result
+    from src.main import _run_one_cycle
+
+    text = "Нужен скрипт Python, чтобы свести выгрузки из двух разных каталогов"
+    published_at = datetime.now(timezone.utc)
+    callbacks = []
+
+    class Notifier:
+        async def send_order(self, item, **kwargs):
+            callbacks.append((item.item_id, kwargs["budget"]))
+            return True
+
+    async def fetch(*args, **kwargs):
+        return [
+            OrderItem(
+                "rss", "Тест", f"feed|{n}", text,
+                url=f"https://www.fl.ru/projects/{n}/catalog.html", published_at=published_at,
+            )
+            for n in (1, 2)
+        ]
+
+    async def empty(*args, **kwargs):
+        return []
+
+    async def llm(*args, order_key, **kwargs):
+        return Level2Result(order_key.endswith("/2"), budget="100 USDT", used_llm=True)
+
+    for name in (
+        "fetch_telegram_web_items", "fetch_freelance_ru_items", "fetch_web_boards_items", "fetch_reddit_items",
+    ):
+        monkeypatch.setattr("src.main." + name, empty)
+    monkeypatch.setattr("src.main.fetch_rss_items", fetch)
+    monkeypatch.setattr("src.main.check_level2_gemini", llm)
+
+    async def run():
+        async with httpx.AsyncClient() as client:
+            await _run_one_cycle(
+                load_config(), EnvSettings(None, None, None, None, None, "test-key", None, None),
+                StateStore(tmp_path / "state.json"), Notifier(), client, None, dry_run=True,
+            )
+
+    asyncio.run(run())
+    assert callbacks == [("feed|2", None)]
 
 
 def test_telethon_reads_oldest_unseen_first_and_stages_cursor(tmp_path: Path) -> None:
@@ -1095,6 +1242,37 @@ def test_tme_web_catches_up_and_shares_canonical_cursor(tmp_path: Path, monkeypa
     asyncio.run(run())
     assert seen_before == [None, "12"]
     assert scans == {"chat": 13} and state.get_telegram_last_id("@CHAT") == 10
+
+
+@pytest.mark.parametrize("second_page", [429, 503, 200])
+def test_tme_public_partial_history_keeps_items_without_cursor(tmp_path: Path, second_page: int) -> None:
+    from src.config import TelegramChatConfig, TelegramConfig
+    from src.telegram_web_source import fetch_telegram_web_items
+
+    state = StateStore(tmp_path / "state.json")
+    state.set_telegram_last_id("chat", 10)
+    scans = {}
+    now = datetime.now(timezone.utc).isoformat()
+
+    def handler(request):
+        if request.url.params.get("before"):
+            return httpx.Response(second_page, text="No preview")
+        return httpx.Response(200, text=(
+            '<div class="tgme_widget_message_wrap"><div data-post="Chat/14">'
+            '<div class="tgme_widget_message_text">Нужен бот для заявок</div>'
+            f'<time datetime="{now}"></time></div>'
+        ))
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await fetch_telegram_web_items(
+                TelegramConfig(chats=[TelegramChatConfig("@Chat", "Чат")]), state, client, scans,
+            )
+
+    assert [item.telegram_message_id for item in asyncio.run(run())] == [14]
+    assert scans == {}
+    assert state.get_telegram_last_id("chat") == 10
+    assert (state.backoff_until("telegram:web") > 0) == (second_page == 429)
 
 
 def test_state_rejects_bad_values_and_keeps_cooldowns_independent(tmp_path: Path) -> None:

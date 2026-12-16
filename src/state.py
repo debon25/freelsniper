@@ -17,6 +17,7 @@ import httpx
 log = logging.getLogger(__name__)
 
 MAX_STATE_BYTES = 5 * 1024 * 1024  # 5 MiB safety cap
+MAX_PENDING_BYTES = 2 * 1024 * 1024
 STATE_VERSION = 1
 ALERT_COOLDOWN_SEC = 24 * 3600
 
@@ -37,6 +38,7 @@ class StateStore:
         self.seen_hashes: dict[str, float] = {}
         self.alert_times: dict[str, float] = {}
         self.backoffs: dict[str, float] = {}
+        self.pending_blob = ""
         self._dirty: bool = False
 
     def reset_empty(self) -> None:
@@ -47,6 +49,7 @@ class StateStore:
         self.seen_hashes = {}
         self.alert_times = {}
         self.backoffs = {}
+        self.pending_blob = ""
         self._dirty = False
 
     @staticmethod
@@ -91,6 +94,10 @@ class StateStore:
         ):
             raise StateError("Invalid legacy alert cooldown.")
 
+        pending = payload.get("pending_blob", "")
+        if not isinstance(pending, str) or len(pending) > MAX_PENDING_BYTES:
+            raise StateError("Invalid encrypted pending orders.")
+
         return payload
 
     def apply_payload(self, payload: dict[str, Any]) -> None:
@@ -110,13 +117,14 @@ class StateStore:
         self.seen_hashes = dict(payload.get("seen_hashes", {}))
         self.alert_times = dict(payload.get("alert_times", {}))
         self.backoffs = dict(payload.get("backoffs", {}))
+        self.pending_blob = payload.get("pending_blob", "")
         legacy = payload.get("last_critical_alert")
         if legacy:
             self.alert_times.setdefault(legacy["key"], legacy["timestamp"])
         self._dirty = self.rss_seen != payload.get("rss_seen", {})
 
     def to_payload(self) -> dict[str, Any]:
-        return {
+        payload = {
             "version": self.version,
             "sequence": self.sequence,
             "telegram_last_ids": self.telegram_last_ids,
@@ -125,6 +133,14 @@ class StateStore:
             "alert_times": self.alert_times,
             "backoffs": self.backoffs,
         }
+        if self.pending_blob:
+            payload["pending_blob"] = self.pending_blob
+        return payload
+
+    def set_pending_blob(self, blob: str) -> None:
+        if blob != self.pending_blob:
+            self.pending_blob = blob
+            self._dirty = True
 
     def load(self) -> None:
         """Load state from local file if it exists; otherwise keep empty state."""

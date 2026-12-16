@@ -380,6 +380,17 @@ class TelegramNotifier:
             disable_notification=silent,
         )
 
+    async def send_lead(self, item: OrderItem, summary: str | None) -> bool:
+        """Send an individual silent notification for a potential client."""
+        title = _truncate_for_html_budget(item.source_title, 60, 200)
+        detail = _truncate_for_html_budget(summary or item.text, 130, 350)
+        content = f"<b>Возможный клиент из Telegram</b>\n\n<b>{title}</b> · {detail}"
+        if self.dry_run:
+            if self.show_dry_run_cards:
+                print(content)
+            return True
+        return await self._send_html(content, reply_markup=build_reply_markup(item), disable_notification=True)
+
     async def send_critical_alert(
         self,
         alert_key: str,

@@ -127,6 +127,38 @@ _PAIN_DOMAIN_RE = re.compile(
     r"|связк\w*\s+(?:с\s+)?(?:crm|срм|getcourse|геткурс|таблиц))\b",
     re.IGNORECASE,
 )
+_OPERATION_RE = re.compile(
+    r"\b(?:заявк\w*|заказ\w*|оплат\w*|возврат\w*|остатк\w*|цен\w*|отч[её]т\w*|"
+    r"счет\w*|счёт\w*|товар\w*|каталог\w*|артикул\w*|таблиц\w*|форм[ауые]|"
+    r"клиент\w*|покупк\w*|ведомост\w*|продаж\w*|"
+    r"файл\w*|фото\w*|excel|csv|pdf|crm|телеграм\w*|telegram)\b", re.I,
+)
+_WORK_ACTION_RE = re.compile(
+    r"\b(?:свер\w*|сопостав\w*|сравн\w*|свести|свожу|свод\w*|перен\w*|выгруж\w*|выгруз\w*|"
+    r"собир\w*|собрать|отслеж\w*|отслед\w*|копир\w*|занос\w*|уведом\w*|пересыл\w*|"
+    r"отправ\w*|поступа\w*|приход\w*|попада\w*|уход\w*|напомин\w*|напомн\w*|"
+    r"почин\w*|исправ\w*|подключ\w*|настро\w*|посчит\w*|расч[её]т\w*|"
+    r"сжать|извлеч\w*|убрать\s+дубли|достать|теря\w*|не\s+работа\w*)\b", re.I,
+)
+_CLIENT_REQUEST_RE = re.compile(
+    r"\b(?:ищ[уе]м?|кто\s+(?:может|сможет|поможет|возьм[её]тся|подключит|настроит|исправит|доработает)|"
+    r"надо|нуж(?:ен|на|но|ны)|требуется|сделайте|настройте|помогите\s+(?:настроить|починить|подключить))\b", re.I,
+)
+_OWN_WORK_RE = re.compile(
+    r"\b(?:как|чем|у\s+кого\s+как|можно\s+ли|подскажите|вручную|руками|каждый\s+день|"
+    r"устал\w*|достало|задолбал\w*|хочу\s+чтобы|хочется\s+чтобы)\b", re.I,
+)
+_DISCUSSION_ONLY_RE = re.compile(
+    r"\b(?:бесплатный\s+урок|открытый\s+урок|приглашаем\s+на\s+вебинар|"
+    r"для\s+курсовой|для\s+школы|просто\s+интересно|порекоменд\w*\s+готовый\s+сервис|"
+    r"какие\s+отч[её]ты\b[^.!?\n]{0,18}\bнужны|"
+    r"где\s+в\s+(?:личном\s+)?кабинете\b[^.!?\n]{0,28}\bскачать)\b", re.I,
+)
+_UNPAID_WORK_RE = re.compile(
+    r"(?:^|[.!?;\n])\s*без\s+оплаты\s*(?:$|[.!?,;\n])|"
+    r"\b(?:работа|задача|заказ|проект|выполнить|сделать|поработать|выполнение|тестовое)\s+"
+    r"(?:будет\s+)?без\s+оплаты\b|\bбез\s+оплаты\s+(?:работы|исполнител\w*|тестового)\b", re.I,
+)
 
 
 def has_business_pain_intent(text: str) -> bool:
@@ -134,6 +166,21 @@ def has_business_pain_intent(text: str) -> bool:
     if len(text.strip()) < 35:
         return False
     return bool(_PAIN_TRIGGER_RE.search(text) and _PAIN_DOMAIN_RE.search(text))
+
+
+def telegram_intent(text: str, *, allow_indirect: bool) -> str | None:
+    """Find explicit client work or a concrete workflow problem in a permitted chat."""
+    if _DISCUSSION_ONLY_RE.search(text):
+        return "discussion"
+    action = _WORK_ACTION_RE.search(text)
+    concrete = bool(action and _OPERATION_RE.search(text))
+    if concrete and _CLIENT_REQUEST_RE.search(text) and has_hiring_intent(text, specific_task=True):
+        return "direct_order"
+    if allow_indirect and action and (
+        has_business_pain_intent(text) or (concrete and _OWN_WORK_RE.search(text))
+    ):
+        return "potential_client"
+    return None
 
 
 def has_hiring_intent(text: str, *, specific_task: bool = False) -> bool:
@@ -160,6 +207,7 @@ class Level1Result:
     passed: bool
     reason: str
     matched_rule: str | None = None
+    intent: str | None = None
 
 
 @dataclass
@@ -173,6 +221,8 @@ class Level2Result:
     reason: str | None = None
     used_llm: bool = False
     fallback_reason: str | None = None
+    intent: str | None = None
+    model: str | None = None
 
 
 FilterResult = Level2Result
@@ -249,7 +299,10 @@ def extract_budget(text: str) -> str | None:
     return None
 
 
-def check_level1(text: str, cfg: FilterConfig, url: str | None = None) -> Level1Result:
+def check_level1(
+    text: str, cfg: FilterConfig, url: str | None = None, *,
+    telegram: bool = False, allow_indirect: bool = False,
+) -> Level1Result:
     """Apply fast deterministic keyword/regex filtering (Level 1)."""
     stripped = text.strip()
     excluded_input = f"{stripped}\n{url}" if url else stripped
@@ -259,6 +312,10 @@ def check_level1(text: str, cfg: FilterConfig, url: str | None = None) -> Level1
     for kw in cfg.exclude_keywords:
         kw_clean = kw.strip().lower()
         if kw_clean and kw_clean in lowered_for_exclusions:
+            if kw_clean == "без оплаты" and not _UNPAID_WORK_RE.search(stripped):
+                continue
+            if kw_clean == "в штат" and not re.search(r"\bв\s+штат\b", re.sub(r"\bне\s+в\s+штат\b", "", lowered)):
+                continue
             return Level1Result(passed=False, reason="exclude_keyword", matched_rule=kw)
 
     for pattern in cfg.exclude_regex:
@@ -268,16 +325,23 @@ def check_level1(text: str, cfg: FilterConfig, url: str | None = None) -> Level1
         except re.error as exc:
             log.warning("Invalid exclude_regex '%s': %s", pattern, exc)
 
+    intent = telegram_intent(stripped, allow_indirect=allow_indirect) if telegram else None
+    if intent == "discussion":
+        return Level1Result(passed=False, reason="discussion")
+
     for pattern in cfg.task_patterns:
         try:
             if re.search(pattern, stripped, re.IGNORECASE):
-                return Level1Result(passed=True, reason="task_pattern", matched_rule=pattern)
+                return Level1Result(passed=True, reason="task_pattern", matched_rule=pattern, intent=intent)
         except re.error as exc:
             log.warning("Invalid task pattern '%s': %s", pattern, exc)
 
     for kw in cfg.website_platform_exclude_keywords:
         if kw.strip() and kw.strip().lower() in lowered_for_exclusions:
             return Level1Result(passed=False, reason="exclude_website_platform", matched_rule=kw)
+
+    if intent:
+        return Level1Result(passed=True, reason=intent, intent=intent)
 
     if extract_canonical_order_key(url, text=stripped) and len(normalize_for_dedup(stripped)) < cfg.min_text_length:
         return Level1Result(passed=True, reason="linked_order")
@@ -315,7 +379,10 @@ _GEMINI_MIN_INTERVAL_SEC = 4.2
 _last_gemini_call_ts: float = 0.0
 
 
-def _gemini_payload(text: str, llm_cfg: LlmConfig, order_key: str | None = None) -> dict:
+def _gemini_payload(
+    text: str, llm_cfg: LlmConfig, order_key: str | None = None, *,
+    intent_hint: str | None = None,
+) -> dict:
     prompt = (llm_cfg.prompt or _DEFAULT_LLM_PROMPT).strip()
     prompt += (
         "\nУказывай бюджет и способ оплаты только при наличии в сообщении. "
@@ -326,8 +393,14 @@ def _gemini_payload(text: str, llm_cfg: LlmConfig, order_key: str | None = None)
         "калькуляторов, платежных уведомлений. Tilda, Wix и WordPress допустимы для таких задач. "
         "Проверяй цель и объём работ. Чистая вёрстка, дизайн, ручной ввод данных и регулярные "
         "обязанности сами по себе не подходят."
+        "\nДобавь поле lead_type со значением direct_order, potential_client или rejected. "
+        "Для direct_order и potential_client ставь is_order: true, для rejected — false. "
+        "potential_client разрешён только при подсказке potential_client: конкретная задача или "
+        "повторяющаяся проблема автора, которую можно решить кодом. Не предполагай, что такой "
+        "человек уже ищет исполнителя или готов платить. Для него используй мягкий черновик. "
+        "Вопрос о кнопке в интерфейсе, общий совет, учебный пример и реклама получают rejected."
     )
-    full_input = f"Сообщение:\n{text[:3000]}"
+    full_input = f"Подсказка фильтра: {intent_hint or 'direct_order'}\n\nСообщение:\n{text[:3000]}"
     if order_key:
         full_input += f"\nПлощадка и идентификатор карточки: {order_key}"
     payload = {
@@ -356,6 +429,13 @@ def _parse_gemini_response(resp: httpx.Response) -> Level2Result:
     parsed = json.loads(_strip_code_fences(raw_text))
     if not isinstance(parsed, dict) or not isinstance(parsed.get("is_order"), bool):
         raise ValueError("Gemini JSON missing boolean 'is_order'")
+    intent = parsed.get("lead_type")
+    if intent is not None and (
+        not isinstance(intent, str)
+        or intent not in {"direct_order", "potential_client", "rejected"}
+        or parsed["is_order"] != (intent != "rejected")
+    ):
+        raise ValueError("Gemini JSON contains inconsistent lead type")
 
     summary = parsed.get("summary")
     if summary is not None:
@@ -407,6 +487,7 @@ def _parse_gemini_response(resp: httpx.Response) -> Level2Result:
         reply_draft=reply_draft,
         reason=reason,
         used_llm=True,
+        intent=intent,
     )
 
 
@@ -451,6 +532,7 @@ async def check_level2_gemini(
     state: StateStore | None = None,
     *,
     order_key: str | None = None,
+    intent_hint: str | None = None,
 ) -> Level2Result:
     """Try configured Gemini models once each, honoring persisted provider backoff."""
     global _last_gemini_call_ts
@@ -475,12 +557,14 @@ async def check_level2_gemini(
                 response = await http.post(
                     f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                     headers={"x-goog-api-key": api_key},
-                    json=_gemini_payload(text, llm_cfg, order_key),
+                    json=_gemini_payload(text, llm_cfg, order_key, intent_hint=intent_hint),
                     timeout=llm_cfg.timeout_sec,
                     follow_redirects=False,
                 )
                 if response.status_code == 200:
-                    return _parse_gemini_response(response)
+                    result = _parse_gemini_response(response)
+                    result.model = model
+                    return result
                 last_reason, delay, details = _gemini_cooldown(response, time.time())
                 log.warning("Gemini %s HTTP %d (%s; backoff %.0fs; quota metadata: %s).",
                             model, response.status_code, last_reason, delay, details or "unavailable")
