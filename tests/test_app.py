@@ -398,8 +398,9 @@ def test_notifier_formatting_escaping_and_buttons() -> None:
         reply_draft="Привет! Сделаю бота на <aiogram> & SQLite. Какая нагрузка ожидается?",
         now_utc=now,
     )
-    assert rendered.startswith("🟢 3/10 — Понятный бот &lt;с нуля&gt; &amp; БД · 💰 10 000 ₽\n")
+    assert rendered.startswith("💰 <b>10 000 ₽</b> · 🟢 3/10 — Понятный бот &lt;с нуля&gt; &amp; БД\n")
     assert "<b>📌 Чат &lt;Python &amp; Bots&gt;</b> · ⏱ 4 мин" in rendered
+    assert "<b>👤 Контакт:</b> @client_user" in rendered
     assert "<b>🤖 Разбор:</b> Бот &lt;aiogram&gt; &amp; БД" in rendered
     assert "🔗 Ссылка:" not in rendered
     assert "<blockquote expandable>" in rendered
@@ -409,14 +410,14 @@ def test_notifier_formatting_escaping_and_buttons() -> None:
     assert "<code>" not in rendered
     assert len(rendered) <= TELEGRAM_MAX_HTML_LENGTH
 
-    # AI fallback badge
+    # AI fallback badge (budget first, then fallback)
     rendered_fallback = format_order_html(
         item,
         budget="5 000 ₽",
         ai_fallback=True,
         now_utc=now,
     )
-    assert rendered_fallback.startswith("⚪ Без AI-разбора · 💰 5 000 ₽\n")
+    assert rendered_fallback.startswith("💰 <b>5 000 ₽</b> · ⚪ Без AI-разбора\n")
 
     # Yellow & red traffic lights
     rendered_yellow = format_order_html(item, fit_level="yellow", fit_reason="Размытое ТЗ", now_utc=now)
@@ -444,30 +445,42 @@ def test_notifier_formatting_escaping_and_buttons() -> None:
     assert "<b>🤖 Разбор:</b> Краткий разбор задачи и сложности" in rendered_huge
     assert "<blockquote expandable>" in rendered_huge and rendered_huge.endswith("</blockquote>")
 
-    # Inline buttons: Open Order URL + optional Copy Reply (copy_text <= 256 chars)
+    # Inline buttons: Open Order URL + direct Write @author + optional Copy Reply (copy_text <= 256 chars)
     markup_url_only = build_reply_markup(item)
     assert markup_url_only == {
-        "inline_keyboard": [[{"text": "🔗 Открыть заказ", "url": "https://t.me/testchat/10"}]]
+        "inline_keyboard": [[
+            {"text": "🔗 Открыть заказ", "url": "https://t.me/testchat/10"},
+            {"text": "✉️ Написать @client_user", "url": "https://t.me/client_user"},
+        ]]
     }
 
     long_draft = "Привет! " + ("Соберу бота на aiogram с БД. " * 20)
     markup_both = build_reply_markup(item, reply_draft=long_draft)
     assert markup_both is not None
     assert len(markup_both["inline_keyboard"]) == 2
-    assert markup_both["inline_keyboard"][0][0] == {
-        "text": "🔗 Открыть заказ",
-        "url": "https://t.me/testchat/10",
-    }
+    assert markup_both["inline_keyboard"][0] == [
+        {"text": "🔗 Открыть заказ", "url": "https://t.me/testchat/10"},
+        {"text": "✉️ Написать @client_user", "url": "https://t.me/client_user"},
+    ]
     copy_btn = markup_both["inline_keyboard"][1][0]
     assert copy_btn["text"] == "📋 Скопировать отклик"
     assert len(copy_btn["copy_text"]["text"]) <= 256
 
-    no_btn_item = OrderItem(
+    no_url_with_contact = OrderItem(
         source_type="rss",
         source_title="RSS",
         item_id="1",
         text="text",
         author_username="some_user",
+    )
+    assert build_reply_markup(no_url_with_contact) == {
+        "inline_keyboard": [[{"text": "✉️ Написать @some_user", "url": "https://t.me/some_user"}]]
+    }
+    no_btn_item = OrderItem(
+        source_type="rss",
+        source_title="RSS",
+        item_id="1b",
+        text="text",
     )
     assert build_reply_markup(no_btn_item) is None
     bad_url_item = OrderItem(
@@ -1483,3 +1496,140 @@ def test_notifier_escapes_just_published_and_bounds_llm_fields() -> None:
     assert "⏱ &lt;1 мин" in card
     assert len(card) <= TELEGRAM_MAX_HTML_LENGTH
     assert card.endswith("</blockquote>")
+
+
+def test_paid_request_recognizes_specialist_phrases() -> None:
+    from src.filters import has_hiring_intent
+
+    assert has_hiring_intent("Посоветуйте спеца по парсингу ВБ, нужно выгружать цены") is True
+    assert has_hiring_intent("Подскажите человека, который настроит телеграм-бота") is True
+    assert has_hiring_intent("Подскажите, как самому настроить python на windows?") is False
+
+
+def test_notifier_excludes_bot_contact_and_preserves_full_expandable_body() -> None:
+    long_text = "Нужен парсер каталога товаров на Python. " + ("Детали ТЗ и требования. " * 70)
+    assert len(long_text) > 1500
+    item = OrderItem(
+        source_type="telegram",
+        source_title="ФРИЛАНС ЧАТ",
+        item_id="@chat_frilans:55",
+        text=long_text,
+        url="https://t.me/chat_frilans/55",
+        author_username="FL_StarBot",
+        telegram_target="chat_frilans",
+    )
+    card = format_order_html(item, budget="15 000 ₽", fit_level="green", fit_reason="3/10 — парсер", max_text_length=700)
+    assert card.startswith("💰 <b>15 000 ₽</b> · 🟢 3/10 — парсер\n")
+    assert "👤 Контакт:" not in card
+    assert "Детали ТЗ и требования." in card
+    # Full text (~1720 chars) is preserved inside expandable blockquote, not cut at 700
+    assert len(card) > 1500
+    markup = build_reply_markup(item)
+    assert markup == {"inline_keyboard": [[{"text": "🔗 Открыть заказ", "url": "https://t.me/chat_frilans/55"}]]}
+
+
+def test_telegram_realtime_listener_and_instant_delivery(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from src.config import EnvSettings, TelegramChatConfig, TelegramConfig
+    from src.main import _process_realtime_event
+    from src.pending import PendingOrders
+    from src.telegram_source import TelegramCollector
+
+    async def _run() -> None:
+        cfg = load_config(Path("config.json"))
+        tg_cfg = TelegramConfig(
+            chats=[TelegramChatConfig(target="@chat_frilans", title="ФРИЛАНС ЧАТ", enabled=True)]
+        )
+        env = EnvSettings(
+            tg_api_id=123, tg_api_hash="hash", tg_string_session="sess",
+            bot_token="bot_tok", target_chat_id="100", gemini_api_key="gem_key",
+            github_token=None, github_repository=None,
+        )
+        collector = TelegramCollector(tg_cfg, env)
+
+        handlers: list = []
+
+        class _FakeClient:
+            def is_connected(self) -> bool:
+                return True
+
+            def add_event_handler(self, cb, ev) -> None:
+                handlers.append(cb)
+
+        fake_entity = SimpleNamespace(id=1471337719, username="chat_frilans")
+        collector._client = _FakeClient()
+        collector._authorized = True
+        collector._entity_cache = {"chat_frilans": fake_entity}
+        collector._rebuild_chat_lookup({"chat_frilans": -1001471337719})
+
+        received: list[tuple[list[OrderItem], dict[str, int]]] = []
+        assert collector.attach_realtime_listener(lambda items, scans: received.append((items, scans))) is True
+        assert collector.realtime_active is True
+        assert len(handlers) == 1
+
+        now = datetime.now(timezone.utc)
+        fake_msg = SimpleNamespace(
+            id=9001,
+            raw_text="Нужен Telegram-бот на Python aiogram для заявок, бюджет 15 000 руб. Пишите @zakazchik_pro",
+            message="",
+            date=now,
+            sender=SimpleNamespace(username="zakazchik_pro"),
+            reply_markup=None,
+            entities=[],
+            out=False,
+        )
+        fake_event = SimpleNamespace(chat_id=-1001471337719, chat=fake_entity, message=fake_msg)
+        await handlers[0](fake_event)
+
+        assert len(received) == 1
+        rt_items, rt_scans = received[0]
+        assert rt_scans == {"chat_frilans": 9001}
+        assert rt_items[0].author_username == "zakazchik_pro"
+
+        sent_payloads: list[dict] = []
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            if "generativelanguage.googleapis.com" in str(request.url):
+                return httpx.Response(
+                    200,
+                    json={
+                        "candidates": [{
+                            "content": {
+                                "parts": [{
+                                    "text": json.dumps({
+                                        "is_order": True,
+                                        "lead_type": "direct_order",
+                                        "summary": "Бот на aiogram для заявок.",
+                                        "budget": "15 000 руб",
+                                        "fit_level": "green",
+                                        "fit_reason": "2/10 — типовой бот",
+                                        "reply_draft": "Привет! Сделаю бота на aiogram. Какие поля в заявке?",
+                                        "reason": "ok",
+                                    })
+                                }]
+                            }
+                        }]
+                    },
+                )
+            if "api.telegram.org" in str(request.url):
+                sent_payloads.append(json.loads(request.content.decode("utf-8")))
+                return httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
+            return httpx.Response(404)
+
+        state = StateStore(tmp_path / "rt_state.json")
+        pending = PendingOrders()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+            notifier = TelegramNotifier("bot_tok", "100", client=client)
+            sent = await _process_realtime_event(
+                rt_items, rt_scans, cfg, env, state, notifier, client, pending,
+                queue_secret=None, dry_run=False, tz_offset_hours=3,
+            )
+            assert sent == 1
+            assert state.get_telegram_last_id("chat_frilans") == 9001
+            assert len(sent_payloads) == 1
+            assert sent_payloads[0]["text"].startswith("💰 <b>15 000 руб</b> · 🟢 2/10 — типовой бот\n")
+            assert "<b>👤 Контакт:</b> @zakazchik_pro" in sent_payloads[0]["text"]
+            kb = sent_payloads[0]["reply_markup"]["inline_keyboard"]
+            assert kb[0][1] == {"text": "✉️ Написать @zakazchik_pro", "url": "https://t.me/zakazchik_pro"}
+
+    asyncio.run(_run())

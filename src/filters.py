@@ -103,7 +103,8 @@ _ADVICE_RE = re.compile(
     re.IGNORECASE,
 )
 _PAID_REQUEST_RE = re.compile(
-    r"\b(?:бюджет|оплач(?:у|иваем)|закажу|ищу\s+(?:разработчик|исполнител)\w*|"
+    r"\b(?:бюджет|оплач(?:у|иваем)|закажу|ищу\s+(?:разработчик|исполнител|спец|программист|фрилансер|мастер|человек)\w*|"
+    r"(?:посоветуйте|подскажите|нуж(?:ен|на|ны))\s+(?:разработчик|исполнител|спец|программист|фрилансер|мастер|человек|ребят)\w*|"
     r"кто\s+(?:может\s+)?(?:сделает|сделать|напишет|написать|разработает|возьм[её]тся|"
     r"починит|починить|исправит|исправить|доработает|доработать|перенес[её]т|перенести))\b",
     re.IGNORECASE,
@@ -184,8 +185,9 @@ def telegram_intent(text: str, *, allow_indirect: bool) -> str | None:
 
 
 def has_hiring_intent(text: str, *, specific_task: bool = False) -> bool:
-    return (specific_task or bool(_HIRING_INTENT_RE.search(text))) and (
-        not _ADVICE_RE.search(text) or bool(_PAID_REQUEST_RE.search(text))
+    paid = bool(_PAID_REQUEST_RE.search(text))
+    return (specific_task or paid or bool(_HIRING_INTENT_RE.search(text))) and (
+        not _ADVICE_RE.search(text) or paid
     )
 
 

@@ -38,8 +38,9 @@ from .telegram_web_source import fetch_telegram_web_items
 from .web_boards_source import fetch_web_boards_items
 
 log = logging.getLogger("freelance_monitor")
-LEAD_CHECKS_PER_CYCLE = 5
+LEAD_CHECKS_PER_CYCLE = 15
 POLL_INTERVAL_SEC = 30
+FULL_TG_RECONCILE_EVERY_N_CYCLES = 10
 
 
 def _configure_logging(verbose: bool) -> None:
@@ -89,6 +90,9 @@ async def _run_one_cycle(
     dry_run: bool,
     tz_offset_hours: int = 3,
     pending: PendingOrders | None = None,
+    *,
+    skip_joined_polling: bool = False,
+    state_lock: asyncio.Lock | None = None,
 ) -> None:
     removed = state.prune(ttl_days=cfg.dedup.ttl_days)
     if removed:
@@ -106,7 +110,13 @@ async def _run_one_cycle(
         scans: dict[str, int] = {}
         try:
             if tg_collector is not None and env.has_telegram_credentials:
-                items = await tg_collector.fetch_items(state, scans, on_batch=emit, on_routed=routed.set_result)
+                items = await tg_collector.fetch_items(
+                    state,
+                    scans,
+                    on_batch=emit,
+                    on_routed=routed.set_result,
+                    skip_joined_polling=skip_joined_polling,
+                )
                 emit(items, scans)
         except CriticalTelegramError as exc:
             log.error("Critical Telegram error: %s", exc)
@@ -317,14 +327,22 @@ async def _run_one_cycle(
                 items, scans = batch
                 live_count += len(items)
                 collected_ids.update(item.item_id for item in items)
-                await process_batch(items, scans)
+                if state_lock is not None:
+                    async with state_lock:
+                        await process_batch(items, scans)
+                else:
+                    await process_batch(items, scans)
     finally:
         for task in collectors:
             task.cancel()
         await asyncio.gather(*collectors, return_exceptions=True)
 
     retries = [entry.item for key, entry in pending.entries.items() if key not in collected_ids]
-    await process_batch(retries, {})
+    if state_lock is not None:
+        async with state_lock:
+            await process_batch(retries, {})
+    else:
+        await process_batch(retries, {})
     if errors:
         raise errors[0]
 
@@ -336,6 +354,134 @@ async def _run_one_cycle(
         log.info("Decision counts: %s", " ".join(
             f"{source}.{stage}={count}" for (source, stage), count in sorted(decisions.items())
         ))
+
+
+async def _process_realtime_event(
+    items: list[OrderItem],
+    scans: dict[str, int],
+    cfg: AppConfig,
+    env: EnvSettings,
+    state: StateStore,
+    notifier: TelegramNotifier,
+    http_client: httpx.AsyncClient,
+    pending: PendingOrders,
+    queue_secret: str | None,
+    dry_run: bool,
+    tz_offset_hours: int,
+) -> int:
+    """Process a single realtime Telegram event batch immediately (1-3s latency)."""
+    stale_cutoff = datetime.now(timezone.utc) - timedelta(hours=MAX_ORDER_AGE_HOURS)
+    indirect_chats = {
+        c.target.casefold().lstrip("@") for c in cfg.telegram.chats if c.enabled and c.allow_indirect
+    }
+    sent_count = 0
+    blocked_chats: set[str] = set()
+
+    for item in items:
+        chat = item.telegram_target
+        msg_id = item.telegram_message_id
+        pub = item.published_at
+        if pub is not None and pub.tzinfo is None:
+            pub = pub.replace(tzinfo=timezone.utc)
+        if pub is None or pub < stale_cutoff:
+            if pub is None and chat is not None:
+                blocked_chats.add(chat)
+            continue
+
+        canonical_hash = compute_canonical_hash(item.url, text=item.text)
+        normalized = normalize_for_dedup(item.text)
+        text_hash = compute_text_hash(item.text) if not canonical_hash and len(normalized) >= 25 else None
+        identity = f"telegram:{chat}:{msg_id}" if chat is not None and msg_id is not None else item.item_id
+        delivery_hash = hashlib.sha256(f"delivered:{identity}".encode()).hexdigest()
+        rejection_hash = hashlib.sha256(f"l2-rejected:{identity}:{item.text}".encode()).hexdigest()
+
+        if any(
+            key and state.is_hash_seen(key)
+            for key in (delivery_hash, text_hash, canonical_hash, rejection_hash)
+        ):
+            if chat is not None and msg_id is not None and chat in scans and chat not in blocked_chats:
+                state.set_telegram_last_id(chat, msg_id)
+            continue
+
+        l1 = check_level1(
+            item.text, cfg.filters, item.url, telegram=chat is not None, allow_indirect=chat in indirect_chats,
+        )
+        l1_rejected = not l1.passed or (
+            chat is not None
+            and cfg.telegram.require_hiring_intent
+            and not (
+                canonical_hash
+                or l1.intent
+                or has_hiring_intent(item.text, specific_task=l1.reason == "task_pattern")
+            )
+        )
+        if l1_rejected:
+            if chat is not None and msg_id is not None and chat in scans and chat not in blocked_chats:
+                state.set_telegram_last_id(chat, msg_id)
+            continue
+
+        potential = l1.intent == "potential_client"
+        l2 = await check_level2_gemini(
+            item.text, cfg.llm, env.gemini_api_key, client=http_client, state=state,
+            order_key=extract_canonical_order_key(item.url, text=item.text),
+            intent_hint=l1.intent,
+        )
+        finalized = False
+        if l2.used_llm:
+            if not l2.is_order or (l2.intent == "potential_client" and chat not in indirect_chats):
+                state.mark_hash_seen(rejection_hash)
+                finalized = True
+            elif potential or l2.intent == "potential_client":
+                finalized = await notifier.send_lead(item, l2.summary)
+                if finalized:
+                    state.mark_hash_seen(delivery_hash)
+            elif await notifier.send_order(
+                item,
+                summary=l2.summary,
+                budget=l2.budget if l2.budget and l2.budget.casefold() in item.text.casefold()
+                else extract_budget(item.text),
+                fit_level=l2.fit_level,
+                fit_reason=l2.fit_reason,
+                reply_draft=l2.reply_draft,
+                used_llm=True,
+                llm_enabled=cfg.llm.enabled,
+                tz_offset_hours=tz_offset_hours,
+            ):
+                for digest in (delivery_hash, text_hash, canonical_hash):
+                    if digest:
+                        state.mark_hash_seen(digest)
+                finalized = True
+            if finalized and state.is_hash_seen(delivery_hash):
+                sent_count += 1
+                if not dry_run:
+                    age = (datetime.now(timezone.utc) - pub).total_seconds()
+                    log.info(
+                        "Realtime delivery confirmed: source=%s publication_age_sec=%.1f",
+                        item.source_type,
+                        age,
+                    )
+
+        if not finalized:
+            pending.put(replace(item, published_at=pub), l2 if l2.used_llm else None)
+            if chat is not None and msg_id is not None:
+                if chat in scans and chat not in blocked_chats:
+                    state.set_telegram_last_id(chat, msg_id - 1)
+                blocked_chats.add(chat)
+            continue
+
+        pending.remove(item.item_id)
+        if chat is not None and msg_id is not None and chat in scans and chat not in blocked_chats:
+            state.set_telegram_last_id(chat, msg_id)
+
+    for chat, scan_id in scans.items():
+        if chat not in blocked_chats:
+            state.set_telegram_last_id(chat, scan_id)
+
+    if not dry_run:
+        if queue_secret:
+            pending.checkpoint(state, queue_secret)
+        state.save()
+    return sent_count
 
 
 async def run_monitor(args: argparse.Namespace) -> int:
@@ -395,6 +541,10 @@ async def run_monitor(args: argparse.Namespace) -> int:
     successful_cycles = 0
     fatal_cycle_error = False
 
+    state_lock = asyncio.Lock()
+    realtime_queue: asyncio.Queue[tuple[list[OrderItem], dict[str, int]]] = asyncio.Queue()
+    realtime_task: asyncio.Task[None] | None = None
+
     try:
         # 1. Restore state (fail-closed if GitHub Release restore fails)
         if gh_sync is not None:
@@ -404,20 +554,59 @@ async def run_monitor(args: argparse.Namespace) -> int:
         queue_secret = os.getenv("PENDING_STATE_KEY") or env.bot_token
         pending = PendingOrders.restore(state, queue_secret)
 
+        async def _realtime_worker() -> None:
+            while not stop_requested:
+                rt_items, rt_scans = await realtime_queue.get()
+                try:
+                    async with state_lock:
+                        await _process_realtime_event(
+                            rt_items,
+                            rt_scans,
+                            cfg,
+                            env,
+                            state,
+                            notifier,
+                            http_client,
+                            pending,
+                            queue_secret,
+                            dry_run=args.dry_run,
+                            tz_offset_hours=args.tz_offset,
+                        )
+                except Exception as exc:
+                    log.warning("Realtime event processing error (%s).", type(exc).__name__)
+                finally:
+                    realtime_queue.task_done()
+
+        if (continuous or shift_seconds > 0) and not args.dry_run and tg_collector is not None:
+            realtime_task = asyncio.create_task(_realtime_worker())
+
         while True:
             cycle_num += 1
             if deadline or continuous:
                 log.info("=== Shift cycle #%d ===", cycle_num)
 
             cycle_started = time.monotonic()
+            skip_joined = bool(
+                realtime_task is not None
+                and tg_collector is not None
+                and tg_collector.realtime_active
+                and cycle_num > 1
+                and (cycle_num % FULL_TG_RECONCILE_EVERY_N_CYCLES != 0)
+            )
             try:
                 async with asyncio.timeout(max(0, deadline - cycle_started) if deadline else None):
                     await _run_one_cycle(
                         cfg, env, state, notifier, http_client, tg_collector,
                         dry_run=args.dry_run, tz_offset_hours=args.tz_offset,
                         pending=pending,
+                        skip_joined_polling=skip_joined,
+                        state_lock=state_lock if realtime_task is not None else None,
                     )
                     successful_cycles += 1
+                    if realtime_task is not None and tg_collector is not None:
+                        tg_collector.attach_realtime_listener(
+                            lambda rt_items, rt_scans: realtime_queue.put_nowait((rt_items, rt_scans))
+                        )
             except TimeoutError:
                 log.info("Shift deadline reached; saving completed work.")
             except StateError:
@@ -427,11 +616,12 @@ async def run_monitor(args: argparse.Namespace) -> int:
                 fatal_cycle_error = isinstance(exc, (AttributeError, TypeError, ConfigError))
 
             if not args.dry_run:
-                if queue_secret:
-                    pending.checkpoint(state, queue_secret)
-                saved = state.save()
-                if saved:
-                    log.info("Local state saved (sequence=%d).", state.sequence)
+                async with state_lock:
+                    if queue_secret:
+                        pending.checkpoint(state, queue_secret)
+                    saved = state.save()
+                    if saved:
+                        log.info("Local state saved (sequence=%d).", state.sequence)
                 if gh_sync is not None:
                     try:
                         await gh_sync.publish()
@@ -475,6 +665,9 @@ async def run_monitor(args: argparse.Namespace) -> int:
         log.error("State error (fail-closed): %s", exc)
         return 1
     finally:
+        if realtime_task is not None:
+            realtime_task.cancel()
+            await asyncio.gather(realtime_task, return_exceptions=True)
         if tg_collector is not None:
             await tg_collector.close()
         await http_client.aclose()

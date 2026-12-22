@@ -5,6 +5,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import html
 import logging
+import re
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -17,8 +18,24 @@ log = logging.getLogger(__name__)
 
 
 TELEGRAM_MAX_HTML_LENGTH = 4096
-DEFAULT_BODY_MAX_LENGTH = 1200
+DEFAULT_BODY_MAX_LENGTH = 3200
 STALE_ORDER_SECONDS = 2 * 3600
+
+_USERNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{3,31}$")
+
+
+def _clean_contact_username(item: OrderItem) -> str | None:
+    """Return valid non-bot contact @username (without leading @), excluding the source chat itself."""
+    raw = (item.author_username or "").strip().lstrip("@")
+    if not raw or not _USERNAME_RE.fullmatch(raw):
+        return None
+    low = raw.lower()
+    if low.endswith("bot"):
+        return None
+    chat_target = (item.telegram_target or "").strip().lstrip("@").lower()
+    if chat_target and low == chat_target:
+        return None
+    return raw
 
 _FIT_EMOJI: dict[str, str] = {
     "green": "🟢",
@@ -133,10 +150,12 @@ def format_order_html(
     """Render a scannable 2-second Telegram HTML card with <blockquote expandable> and <=4096 cap."""
     header_lines: list[str] = []
 
-    # Line 1: Verdict / AI-fallback + Budget
+    # Line 1: Budget first (if specified by client) + Verdict / AI-fallback
     emoji = _FIT_EMOJI.get((fit_level or "").strip().lower())
     budget_clean = truncate_text(budget, 80) if budget else None
     line1_parts: list[str] = []
+    if budget_clean:
+        line1_parts.append(f"💰 <b>{html.escape(budget_clean, quote=False)}</b>")
     if emoji:
         if fit_reason and fit_reason.strip():
             line1_parts.append(f"{emoji} {html.escape(truncate_text(fit_reason, 120), quote=False)}")
@@ -145,8 +164,6 @@ def format_order_html(
     elif ai_fallback:
         line1_parts.append("⚪ Без AI-разбора")
 
-    if budget_clean:
-        line1_parts.append(f"💰 {html.escape(budget_clean, quote=False)}")
     if line1_parts:
         header_lines.append(" · ".join(line1_parts))
 
@@ -158,17 +175,22 @@ def format_order_html(
         source_line += f" · {html.escape(freshness, quote=False)}"
     header_lines.append(source_line)
 
-    # Line 3: AI Breakdown
+    # Line 3 (optional): Direct client contact @username (no need to join chat)
+    contact = _clean_contact_username(item)
+    if contact:
+        header_lines.append(f"<b>👤 Контакт:</b> @{html.escape(contact, quote=False)}")
+
+    # Line 4: AI Breakdown
     if summary and summary.strip():
         header_lines.append(f"<b>🤖 Разбор:</b> {html.escape(truncate_text(summary, 240), quote=False)}")
 
     header = "\n".join(header_lines)
 
-    # Expandable native blockquote for original order text (capped to <= 4096 HTML chars)
+    # Expandable native blockquote with full order text (tap to expand without opening chat)
     bq_open = "<blockquote expandable>"
     bq_close = "</blockquote>"
     remaining_for_body = TELEGRAM_MAX_HTML_LENGTH - len(header) - 2 - len(bq_open) - len(bq_close)
-    body_cap = min(max_text_length, DEFAULT_BODY_MAX_LENGTH)
+    body_cap = min(max(max_text_length, DEFAULT_BODY_MAX_LENGTH), DEFAULT_BODY_MAX_LENGTH)
     escaped_body = _truncate_for_html_budget(item.text, body_cap, remaining_for_body)
 
     parts = [header]
@@ -184,15 +206,21 @@ def build_reply_markup(
     item: OrderItem,
     reply_draft: str | None = None,
 ) -> dict[str, Any] | None:
-    """Build inline keyboard with Open Order URL button and optional Copy Reply button."""
+    """Build inline keyboard: Open Order + direct Write to @author + Copy Reply."""
     rows: list[list[dict[str, Any]]] = []
+    nav_row: list[dict[str, Any]] = []
     if item.url and len(item.url) <= 2048:
         try:
             url = urlsplit(item.url)
             if url.scheme in {"http", "https"} and url.hostname and not url.username:
-                rows.append([{"text": "🔗 Открыть заказ", "url": item.url}])
+                nav_row.append({"text": "🔗 Открыть заказ", "url": item.url})
         except ValueError:
             pass
+    contact = _clean_contact_username(item)
+    if contact:
+        nav_row.append({"text": f"✉️ Написать @{contact}", "url": f"https://t.me/{contact}"})
+    if nav_row:
+        rows.append(nav_row)
     if reply_draft and reply_draft.strip():
         copy_payload = truncate_text(reply_draft.strip(), TELEGRAM_COPY_TEXT_MAX)
         if copy_payload:
@@ -381,10 +409,21 @@ class TelegramNotifier:
         )
 
     async def send_lead(self, item: OrderItem, summary: str | None) -> bool:
-        """Send an individual silent notification for a potential client."""
+        """Send an individual silent notification for a potential client with full expandable text."""
         title = _truncate_for_html_budget(item.source_title, 60, 200)
-        detail = _truncate_for_html_budget(summary or item.text, 130, 350)
-        content = f"<b>Возможный клиент из Telegram</b>\n\n<b>{title}</b> · {detail}"
+        detail = _truncate_for_html_budget(summary or item.text, 200, 400)
+        lines = [f"<b>Возможный клиент из Telegram</b>", f"<b>📌 {title}</b>"]
+        contact = _clean_contact_username(item)
+        if contact:
+            lines.append(f"<b>👤 Контакт:</b> @{html.escape(contact, quote=False)}")
+        if detail:
+            lines.append(f"<b>🤖 Суть:</b> {detail}")
+        header = "\n".join(lines)
+        bq_open = "<blockquote expandable>"
+        bq_close = "</blockquote>"
+        remaining = TELEGRAM_MAX_HTML_LENGTH - len(header) - 2 - len(bq_open) - len(bq_close)
+        body = _truncate_for_html_budget(item.text, DEFAULT_BODY_MAX_LENGTH, remaining)
+        content = f"{header}\n\n{bq_open}{body}{bq_close}" if body else header
         if self.dry_run:
             if self.show_dry_run_cards:
                 print(content)

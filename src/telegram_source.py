@@ -11,7 +11,7 @@ import time
 from urllib.parse import urlsplit
 from typing import Any
 
-from telethon import TelegramClient
+from telethon import TelegramClient, events
 from telethon.errors import (
     AuthKeyDuplicatedError,
     AuthKeyUnregisteredError,
@@ -141,6 +141,37 @@ def _message_date(msg: Any) -> datetime | None:
     return date
 
 
+def _message_to_order_item(
+    msg: Any,
+    entity: Any,
+    chat_cfg: TelegramChatConfig,
+    cache_key: str,
+) -> OrderItem | None:
+    """Convert a Telethon message into an OrderItem, or None if skipped/empty."""
+    is_user_dialog = isinstance(entity, User)
+    if is_user_dialog and getattr(msg, "out", False):
+        return None
+    text = (getattr(msg, "raw_text", None) or getattr(msg, "message", None) or "").strip()
+    url = _build_message_url(entity, int(msg.id), msg=msg, text=text)
+    if not text:
+        if not url or not extract_canonical_order_key(url):
+            return None
+        text = url
+    chat_username = getattr(entity, "username", None)
+    author_username = _extract_author_username(msg, text, chat_username)
+    return OrderItem(
+        source_type="telegram",
+        source_title=chat_cfg.title,
+        item_id=f"{chat_cfg.target}:{msg.id}",
+        text=text,
+        url=url,
+        author_username=author_username,
+        published_at=_message_date(msg),
+        telegram_target=cache_key,
+        telegram_message_id=int(msg.id),
+    )
+
+
 async def _fetch_single_chat(
     client: TelegramClient,
     chat_cfg: TelegramChatConfig,
@@ -189,38 +220,14 @@ async def _fetch_single_chat(
     cutoff = datetime.now(timezone.utc) - timedelta(hours=tg_cfg.initial_max_age_hours)
     items: list[OrderItem] = []
 
-    is_user_dialog = isinstance(entity, User)
-
     # Process oldest to newest for natural notification order
     for msg in raw_messages:
-        if is_user_dialog and getattr(msg, "out", False):
+        item = _message_to_order_item(msg, entity, chat_cfg, cache_key)
+        if item is None:
             continue
-        text = (getattr(msg, "raw_text", None) or getattr(msg, "message", None) or "").strip()
-        url = _build_message_url(entity, int(msg.id), msg=msg, text=text)
-        if not text:
-            if not url or not extract_canonical_order_key(url):
-                continue
-            text = url
-
-        msg_date = _message_date(msg)
-
-        if last_id is None and msg_date is not None and msg_date < cutoff:
+        if last_id is None and item.published_at is not None and item.published_at < cutoff:
             continue
-
-        author_username = _extract_author_username(msg, text, chat_username)
-        items.append(
-            OrderItem(
-                source_type="telegram",
-                source_title=chat_cfg.title,
-                item_id=f"{chat_cfg.target}:{msg.id}",
-                text=text,
-                url=url,
-                author_username=author_username,
-                published_at=msg_date,
-                telegram_target=cache_key,
-                telegram_message_id=int(msg.id),
-            )
-        )
+        items.append(item)
 
     scan_ids[cache_key] = max_id
     return items
@@ -239,7 +246,19 @@ class TelegramCollector:
         self._authorized: bool = False
         self._dialogs_refresh_at = 0.0
         self._entity_cache: dict[str, Any] = {}
+        self._chat_by_id: dict[int, tuple[TelegramChatConfig, Any, str]] = {}
+        self._chat_by_username: dict[str, tuple[TelegramChatConfig, Any, str]] = {}
+        self._realtime_handler: Any = None
         self.unjoined_chats: list[TelegramChatConfig] = []
+
+    @property
+    def realtime_active(self) -> bool:
+        return (
+            self._realtime_handler is not None
+            and self._client is not None
+            and self._client.is_connected()
+            and self._authorized
+        )
 
     async def _reset_client(self) -> None:
         client = self._client
@@ -247,11 +266,39 @@ class TelegramCollector:
         self._authorized = False
         self._dialogs_refresh_at = 0.0
         self._entity_cache.clear()
+        self._chat_by_id.clear()
+        self._chat_by_username.clear()
+        self._realtime_handler = None
         if client is not None:
             try:
                 await client.disconnect()
             except Exception:
                 pass
+
+    def _rebuild_chat_lookup(self, dialog_ids_by_key: dict[str, int]) -> None:
+        by_id: dict[int, tuple[TelegramChatConfig, Any, str]] = {}
+        by_user: dict[str, tuple[TelegramChatConfig, Any, str]] = {}
+        for chat_cfg in self.tg_cfg.chats:
+            if not chat_cfg.enabled:
+                continue
+            key = chat_cfg.target.strip().lower().lstrip("@")
+            entity = self._entity_cache.get(key)
+            if entity is None:
+                continue
+            entry = (chat_cfg, entity, key)
+            username = getattr(entity, "username", None)
+            if username:
+                by_user[str(username).lower()] = entry
+            if not key.lstrip("-").isdigit():
+                by_user[key] = entry
+            dialog_id = dialog_ids_by_key.get(key)
+            if dialog_id is not None:
+                by_id[dialog_id] = entry
+            entity_id = getattr(entity, "id", None)
+            if isinstance(entity_id, int):
+                by_id[entity_id] = entry
+        self._chat_by_id = by_id
+        self._chat_by_username = by_user
 
     async def _warm_dialog_cache(self, client: TelegramClient) -> None:
         """Load all joined chats/channels/bots in 1 RPC to avoid ResolveUsername FloodWait."""
@@ -259,18 +306,66 @@ class TelegramCollector:
             return
         count = 0
         entities: dict[str, Any] = {}
+        dialog_ids_by_key: dict[str, int] = {}
         async for dialog in client.iter_dialogs():
             entity = dialog.entity
             count += 1
             username = getattr(entity, "username", None)
-            if username:
-                entities[username.lower()] = entity
             dialog_id = getattr(dialog, "id", None)
+            if username:
+                u_key = username.lower()
+                entities[u_key] = entity
+                if isinstance(dialog_id, int):
+                    dialog_ids_by_key[u_key] = dialog_id
             if dialog_id is not None:
-                entities[str(dialog_id)] = entity
+                d_key = str(dialog_id)
+                entities[d_key] = entity
+                if isinstance(dialog_id, int):
+                    dialog_ids_by_key[d_key] = dialog_id
         self._entity_cache = entities
+        self._rebuild_chat_lookup(dialog_ids_by_key)
         self._dialogs_refresh_at = time.monotonic() + 1800
         log.info("Loaded %d Telegram dialogs into local entity cache (0 ResolveUsername calls).", count)
+
+    def attach_realtime_listener(
+        self,
+        on_event: Callable[[list[OrderItem], dict[str, int]], None],
+    ) -> bool:
+        """Attach Telethon events.NewMessage listener for instant (<2s) Telegram delivery."""
+        if self._client is None or not self._client.is_connected() or not self._authorized:
+            return False
+        if self._realtime_handler is not None:
+            return True
+
+        async def _on_new_message(event: Any) -> None:
+            try:
+                chat_id = getattr(event, "chat_id", None)
+                match = self._chat_by_id.get(chat_id) if isinstance(chat_id, int) else None
+                if match is None:
+                    chat = getattr(event, "chat", None)
+                    username = getattr(chat, "username", None)
+                    if username:
+                        match = self._chat_by_username.get(str(username).lower())
+                if match is None:
+                    return
+                chat_cfg, entity, cache_key = match
+                msg = getattr(event, "message", None)
+                if msg is None or getattr(msg, "id", None) is None:
+                    return
+                item = _message_to_order_item(msg, entity, chat_cfg, cache_key)
+                if item is None:
+                    return
+                on_event([item], {cache_key: int(msg.id)})
+            except Exception as exc:
+                log.warning("Realtime Telegram event handler error (%s).", type(exc).__name__)
+
+        self._client.add_event_handler(_on_new_message, events.NewMessage())
+        self._realtime_handler = _on_new_message
+        log.info(
+            "Telegram realtime listener attached (%d joined chat(s) monitored instantaneously).",
+            len({v[2] for v in (*self._chat_by_id.values(), *self._chat_by_username.values())}),
+        )
+        return True
 
     async def _ensure_connected(self) -> TelegramClient:
         if self._client is not None and self._client.is_connected() and self._authorized:
@@ -306,6 +401,7 @@ class TelegramCollector:
         self, state: StateStore, scan_ids: dict[str, int], *,
         on_batch: Callable[[list[OrderItem], dict[str, int]], None] | None = None,
         on_routed: Callable[[list[TelegramChatConfig]], None] | None = None,
+        skip_joined_polling: bool = False,
     ) -> list[OrderItem]:
         """Collect new messages from enabled Telegram chats passively."""
         enabled_chats = [c for c in self.tg_cfg.chats if c.enabled]
@@ -358,6 +454,13 @@ class TelegramCollector:
         self.unjoined_chats = unjoined_chats
         if on_routed is not None:
             on_routed(unjoined_chats)
+        if skip_joined_polling and self.realtime_active:
+            log.debug(
+                "Skipping joined Telegram history poll (realtime active for %d chat(s); %d via t.me/s/).",
+                len(joined_chats),
+                len(unjoined_chats),
+            )
+            return []
         log.info(
             "Telegram routing: %d joined chat(s) via Telethon, %d unjoined -> public t.me/s/ fallback.",
             len(joined_chats),
