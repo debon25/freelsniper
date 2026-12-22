@@ -11,7 +11,7 @@ import time
 
 import httpx
 
-from .config import OrderItem, TelegramChatConfig, TelegramConfig
+from .config import MAX_ORDER_AGE_HOURS, OrderItem, TelegramChatConfig, TelegramConfig
 from .filters import extract_canonical_order_key, extract_contact_username
 from .rss_source import html_to_text
 from .state import StateStore
@@ -135,7 +135,7 @@ async def fetch_telegram_web_items(
             high_water = last_id
             before = None
             complete = False
-            cutoff = datetime.now(timezone.utc) - timedelta(hours=36)
+            cutoff = datetime.now(timezone.utc) - timedelta(hours=MAX_ORDER_AGE_HOURS)
             for _ in range(10):
                 if state.backoff_until("telegram:web") > time.time():
                     break

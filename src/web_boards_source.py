@@ -9,7 +9,7 @@ import re
 
 import httpx
 
-from .config import OrderItem
+from .config import MAX_ORDER_AGE_HOURS, OrderItem
 from .filters import has_hiring_intent
 from .rss_source import html_to_text
 from .state import StateStore
@@ -356,7 +356,7 @@ def parse_pchel_html(
             continue
         date_match = _PCHEL_DATE_RE.search(card)
         published_at = _parse_relative_ru_time(html_to_text(date_match[1]), now) if date_match else None
-        if published_at is None or published_at < now - timedelta(hours=36):
+        if published_at is None or published_at < now - timedelta(hours=MAX_ORDER_AGE_HOURS):
             continue
 
         title = html_to_text(raw_title)
@@ -402,7 +402,7 @@ async def _fetch_github_bounties(
     )
     items: list[OrderItem] = []
     seen_local: set[str] = set()
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=36)
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=MAX_ORDER_AGE_HOURS)
     for query in queries:
         try:
             resp = await http.get(
@@ -481,7 +481,7 @@ async def _fetch_hackernews_freelance(
             HN_ALGOLIA_URL,
             params={
                 "tags": f"comment,story_{story_id}", "query": "python", "hitsPerPage": 50,
-                "numericFilters": f"created_at_i>{int((datetime.now(timezone.utc) - timedelta(hours=36)).timestamp())}",
+                "numericFilters": f"created_at_i>{int((datetime.now(timezone.utc) - timedelta(hours=MAX_ORDER_AGE_HOURS)).timestamp())}",
             },
         )
         if comm_resp.status_code != 200:

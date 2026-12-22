@@ -11,7 +11,7 @@ from typing import Any
 from dotenv import load_dotenv
 
 
-MAX_ORDER_AGE_HOURS = 36
+MAX_ORDER_AGE_HOURS = 8
 
 
 class ConfigError(ValueError):
@@ -47,7 +47,7 @@ class TelegramConfig:
     chats: list[TelegramChatConfig] = field(default_factory=list)
     pause_between_chats_sec: tuple[float, float] = (1.5, 3.5)
     initial_fetch_limit: int = 15
-    initial_max_age_hours: int = 24
+    initial_max_age_hours: int = MAX_ORDER_AGE_HOURS
     max_messages_per_chat: int = 100
     require_hiring_intent: bool = True
 

@@ -12,7 +12,7 @@ import re
 import feedparser
 import httpx
 
-from .config import OrderItem, RssFeedConfig
+from .config import MAX_ORDER_AGE_HOURS, OrderItem, RssFeedConfig
 from .filters import extract_contact_username
 from .state import StateStore
 
@@ -180,7 +180,7 @@ async def fetch_rss_items(
                     resp.content,
                     feed,
                     state=state,
-                    max_age_hours=36,
+                    max_age_hours=MAX_ORDER_AGE_HOURS,
                 )
                 log.info("RSS feed '%s': %d new item(s).", feed.name, len(feed_items))
                 if on_batch is None:

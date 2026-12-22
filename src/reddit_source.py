@@ -9,7 +9,7 @@ import time
 
 import httpx
 
-from .config import OrderItem
+from .config import MAX_ORDER_AGE_HOURS, OrderItem
 from .state import StateStore
 
 log = logging.getLogger(__name__)
@@ -122,7 +122,7 @@ async def fetch_reddit_items(
             try:
                 resp = await http.get(
                     ARCTIC_SHIFT_URL,
-                    params={"subreddit": sub, "limit": 50, "sort": "desc", "after": "36h"},
+                    params={"subreddit": sub, "limit": 50, "sort": "desc", "after": f"{MAX_ORDER_AGE_HOURS}h"},
                 )
                 if resp.status_code != 200:
                     if resp.status_code in {404, 422, 429, 503}:

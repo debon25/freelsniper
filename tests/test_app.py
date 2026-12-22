@@ -11,7 +11,7 @@ import time
 import httpx
 import pytest
 
-from src.config import FilterConfig, LlmConfig, OrderItem, RssFeedConfig, load_config
+from src.config import FilterConfig, LlmConfig, MAX_ORDER_AGE_HOURS, OrderItem, RssFeedConfig, load_config
 from src.filters import (
     check_level1,
     check_level2_gemini,
@@ -711,10 +711,10 @@ def test_gemini_day_without_retry_hint_resets_at_pacific_midnight() -> None:
     assert (category, delay) == ("rpd", 3600)
 
 
-def test_rss_keeps_36h_window_after_start_and_restart(tmp_path: Path) -> None:
+def test_rss_keeps_max_age_window_after_start_and_restart(tmp_path: Path) -> None:
     now = datetime.now(timezone.utc)
-    recent_str = (now - timedelta(hours=30)).strftime("%a, %d %b %Y %H:%M:%S +0000")
-    old_str = (now - timedelta(hours=48)).strftime("%a, %d %b %Y %H:%M:%S +0000")
+    recent_str = (now - timedelta(hours=MAX_ORDER_AGE_HOURS - 2)).strftime("%a, %d %b %Y %H:%M:%S +0000")
+    old_str = (now - timedelta(hours=MAX_ORDER_AGE_HOURS + 4)).strftime("%a, %d %b %Y %H:%M:%S +0000")
     rss_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
     <rss version="2.0"><channel><title>Feed</title>
       <item><guid>id-new</guid><title>Fresh task</title><link>https://example.com/1</link><pubDate>{recent_str}</pubDate></item>
@@ -730,7 +730,7 @@ def test_rss_keeps_36h_window_after_start_and_restart(tmp_path: Path) -> None:
 
     async def _run() -> None:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler_rss)) as client:
-            # A 30-hour-old item remains eligible on cold start.
+            # An item within MAX_ORDER_AGE_HOURS remains eligible on cold start.
             items = await fetch_rss_items([feed], state, client=client)
             assert [i.title for i in items] == ["Fresh task"]
             assert state.is_rss_seen(feed.url, "id-old")
@@ -1376,7 +1376,7 @@ def test_source_http_backoffs_do_not_block_other_feeds(tmp_path: Path) -> None:
             return httpx.Response(403)
         sub = request.url.params["subreddit"]
         calls.append(sub)
-        assert request.url.params["after"] == "36h"
+        assert request.url.params["after"] == f"{MAX_ORDER_AGE_HOURS}h"
         if sub == "flaky":
             return httpx.Response(422, json={"error": "Timeout"})
         return httpx.Response(200, json={"data": []})
