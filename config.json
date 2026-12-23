@@ -452,16 +452,6 @@
         "enabled": true
       },
       {
-        "target": "@freelancetg_dev",
-        "title": "Фриланс-заказы для программистов | freelance.tg",
-        "enabled": true
-      },
-      {
-        "target": "@freelancetg_web",
-        "title": "Фриланс-заказы для веб-разработчиков | freelance.tg",
-        "enabled": true
-      },
-      {
         "target": "@pythonpythonjobs",
         "title": "Python — вакансии и стажировки",
         "enabled": true
@@ -890,7 +880,9 @@
       "телефон или компьютер",
       "kwork",
       "kwork.ru",
-      "кворк"
+      "кворк",
+      "freelance.tg",
+      "freelancetg_"
     ],
     "exclude_regex": [
       "[їєґЇЄҐ]",
